@@ -191,16 +191,13 @@ typedef uint32_t (*ZatexCapsFn)(void);
 #define ZATEX_CAP_NEED_COUNTS (1u << 2)
 #define ZATEX_CAP_ERR_CODE (1u << 3)
 
-static void *zatex_handle = NULL;
 static ZatexLayoutFn zatex_layout = NULL;
 static ZatexLayoutExFn zatex_layout_ex = NULL;
-// DIET: version query retired (see ZATEX_ADOPT); no version static remains.
+// DIET: version query retired (see zatex_adopt); no version static remains.
 
-// Negotiated caps (issue #364): valid only when zatex_has_caps (the
-// dylib exports zatex_capabilities); otherwise the v1 baseline below,
-// never a gate — per-symbol presence stays authoritative (issue #361).
+// Negotiated caps (issue #364): populated when the dylib exports
+// zatex_capabilities; otherwise 0 — per-symbol presence stays authoritative.
 static uint32_t zatex_engine_caps = 0;
-static int zatex_has_caps = 0;
 // Precomputed _ex adoption (issue #364): the caps word is authoritative
 // when offered, per-symbol presence otherwise — use sites read one int
 // instead of re-branching.
@@ -212,28 +209,24 @@ static int zatex_tried_load = 0;
 static int zatex_missing_noticed = 0;
 
 // Wire one opened handle: the required v1 entry plus the optional
-// surface (issues #361/#364). Macro so the ship loop and the TEST_HOOKS
-// double path below share it with zero call overhead: caps are
-// negotiated once here and precomputed into zatex_negotiated_ex; old
-// dylibs simply lack the symbols and the v1 path stays bit-identical.
-#define ZATEX_ADOPT(h, ok) do { \
-    ZatexLayoutFn fn = (ZatexLayoutFn)dlsym(h, "zatex_layout_utf8"); \
-    ok = (fn != NULL); \
-    if (ok) { \
-        zatex_handle = h; \
-        zatex_layout = fn; \
-        zatex_layout_ex = (ZatexLayoutExFn)dlsym(h, "zatex_layout_utf8_ex"); \
-        ZatexCapsFn cf = (ZatexCapsFn)dlsym(h, "zatex_capabilities"); \
-        zatex_engine_caps = 0; \
-        zatex_has_caps = 0; \
-        if (cf) { \
-            zatex_engine_caps = cf(); \
-            zatex_has_caps = 1; \
-        } \
-        zatex_negotiated_ex = zatex_layout_ex != NULL && \
-            (!zatex_has_caps || (zatex_engine_caps & ZATEX_CAP_X_SCALE) != 0); \
-    } \
-} while (0)
+// surface (issues #361/#364). Table-driven dlsym loop keeps arm64 __TEXT
+// tight; caps are negotiated once here and precomputed into
+// zatex_negotiated_ex; old dylibs lack the symbols and keep the v1 path.
+static int zatex_adopt(void *h) {
+    static const char *const syms[3] = {
+        "zatex_layout_utf8", "zatex_layout_utf8_ex", "zatex_capabilities",
+    };
+    void *ptrs[3];
+    for (int i = 0; i < 3; i++) ptrs[i] = dlsym(h, syms[i]);
+    if (!ptrs[0]) return 0;
+    zatex_layout = (ZatexLayoutFn)ptrs[0];
+    zatex_layout_ex = (ZatexLayoutExFn)ptrs[1];
+    uint32_t caps = ptrs[2] ? ((ZatexCapsFn)ptrs[2])() : 0;
+    zatex_engine_caps = caps;
+    zatex_negotiated_ex = zatex_layout_ex != NULL &&
+        (!ptrs[2] || (caps & ZATEX_CAP_X_SCALE) != 0);
+    return 1;
+}
 
 static void zatex_try_load(void) {
     if (zatex_tried_load) return;
@@ -246,9 +239,7 @@ static void zatex_try_load(void) {
     if (td && td[0]) {
         void *th = dlopen(td, RTLD_NOW | RTLD_LOCAL);
         if (th) {
-            int tok = 0;
-            ZATEX_ADOPT(th, tok);
-            if (!tok) dlclose(th);
+            if (!zatex_adopt(th)) dlclose(th);
             else return;
         }
     }
@@ -257,44 +248,28 @@ static void zatex_try_load(void) {
     // absolute path from the pinned submodule build), then the
     // documented install path. Nothing else is probed: production
     // surfaces a minimal interface, never a search-path hunt.
-    static const char *paths[] = {
-        NULL, // filled below: bundle Resources/libzatex.dylib
-        NULL, // filled below: $READ_ZATEX_LIB
-        "/usr/local/lib/libzatex.dylib",
-    };
-    char env_path[1024];
-    env_path[0] = '\0';
-    const char *env = getenv("READ_ZATEX_LIB");
-    if (env && env[0]) {
-        size_t n = strlen(env);
-        if (n < sizeof(env_path)) memcpy(env_path, env, n + 1);
-    }
     char bundle_path[1024];
     bundle_path[0] = '\0';
     CFBundleRef bundle = CFBundleGetMainBundle();
     if (bundle) {
         CFURLRef res = CFBundleCopyResourcesDirectoryURL(bundle);
         if (res) {
-            CFStringRef p = CFURLCopyFileSystemPath(res, kCFURLPOSIXPathStyle);
-            if (p) {
-                if (CFStringGetCString(p, bundle_path, sizeof(bundle_path) - 32, kCFStringEncodingUTF8)) {
-                    size_t n = strlen(bundle_path);
-                    memcpy(bundle_path + n, "/libzatex.dylib", 17);
-                }
-                CFRelease(p);
-            }
+            if (CFURLGetFileSystemRepresentation(res, true, (UInt8 *)bundle_path, sizeof(bundle_path) - 32))
+                strcat(bundle_path, "/libzatex.dylib");
             CFRelease(res);
         }
     }
-    paths[1] = env_path[0] ? env_path : NULL;
+    const char *paths[3] = {
+        bundle_path,
+        getenv("READ_ZATEX_LIB"),
+        "/usr/local/lib/libzatex.dylib",
+    };
     for (int k = 0; k < 3; k++) {
-        const char *path = (k == 0) ? bundle_path : paths[k];
+        const char *path = paths[k];
         if (!path || !path[0]) continue;
         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!h) continue;
-        int ok = 0;
-        ZATEX_ADOPT(h, ok);
-        if (!ok) {
+        if (!zatex_adopt(h)) {
             dlclose(h);
             continue;
         }
@@ -335,9 +310,7 @@ static void zatex_ensure_font(void) {
 static uint16_t zatex_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
     (void)ctx;
     (void)font;
-    zatex_ensure_font();
-    // No null-font guard: layout_once gates every engine path on the font
-    // (same accepted precondition as the ink hook below).
+    // zatex_layout_once gates every engine path on zatex_font != NULL.
     UniChar ustr[2];
     UniChar *up = ustr;
     CFIndex ulen = 0;
@@ -364,7 +337,6 @@ static uint16_t zatex_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
 static int32_t zatex_advance(const void *ctx, uint16_t font, uint16_t glyph) {
     (void)ctx;
     (void)font;
-    zatex_ensure_font();
     if (glyph == 0) return 500;
     CGGlyph g = glyph;
     CGSize adv;
@@ -535,6 +507,19 @@ static void zatex_blit_cached(CGContextRef ctx, ZatexAtlasEntry *e, float x, flo
     CGContextRestoreGState(ctx);
 }
 
+static void zatex_draw_run_glyphs(CTFontRef rf, CGContextRef ctx, const ZatexRun *rn,
+                                  double base, double by, double scale) {
+    uint32_t n = rn->glyph_count;
+    int64_t acc = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        uint16_t gl = zatex_glyphs[rn->glyph_start + k];
+        zatex_gbuf[k] = (CGGlyph)gl;
+        zatex_pos[k] = CGPointMake((float)(base + acc * scale), (float)by);
+        acc += zatex_advance(NULL, rn->font_id, gl);
+    }
+    CTFontDrawGlyphs(rf, zatex_gbuf, zatex_pos, (CFIndex)n, ctx);
+}
+
 // Rasterize a laid-out formula into the shared 2x coverage atlas (white
 // ink, like shape_rasterize_entry) and cut the entry's slice. Mirrored
 // storage, exactly like the body path: the flipped-view ClipToMask blit
@@ -603,14 +588,7 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
             base = 0.0;
         }
         // n already bounded to 1024 by the loop guard above.
-        int64_t acc = 0;
-        for (uint32_t k = 0; k < n; k++) {
-            uint16_t gl = zatex_glyphs[rn->glyph_start + k];
-            zatex_gbuf[k] = (CGGlyph)gl;
-            zatex_pos[k] = CGPointMake((float)(base + acc * s_run * RASTER_SCALE), (float)by);
-            acc += zatex_advance(NULL, rn->font_id, gl);
-        }
-        CTFontDrawGlyphs(rf, zatex_gbuf, zatex_pos, (CFIndex)n, g_atlas_ctx);
+        zatex_draw_run_glyphs(rf, g_atlas_ctx, rn, base, by, s_run * RASTER_SCALE);
         if (stretch) CGContextRestoreGState(g_atlas_ctx);
         CFRelease(rf);
     }
@@ -689,16 +667,6 @@ static const char *zatex_nfc(const char *tex, int tex_len, int *n) {
 static uint32_t zatex_colors[ZATEX_RUNS_CAP];
 static int zatex_has_color = 0;
 
-// write(2) diagnostics, never fprintf (issue #391 __TEXT diet): the two
-// one-shot notices below are the only prints in this TU, and the format
-// call pulls stdio machinery into the binary. stderr is unbuffered, so
-// bytes hit the fd in order either way. Literal + one dynamic part.
-static void zatex_diag2(const char *a, const char *b) {
-    if (a) (void)write(2, a, strlen(a));
-    if (b) (void)write(2, b, strlen(b));
-    (void)write(2, "\n", 1);
-}
-
 static int zatex_layout_once(const char *tex, int tex_len, int display, ZatexLayout *out) {
     if (!tex || tex_len <= 0 || tex_len > ZATEX_INPUT_CAP) return ZATEX_FALLBACK;
     zatex_try_load();
@@ -739,14 +707,6 @@ static int zatex_layout_once(const char *tex, int tex_len, int display, ZatexLay
         rc = zatex_layout(ntx, (size_t)nlen, display ? true : false, &zatex_metrics,
                           zatex_runs, ZATEX_RUNS_CAP, zatex_rules, ZATEX_RULES_CAP,
                           zatex_glyphs, ZATEX_GLYPHS_CAP, out);
-    if (rc == 6 &&
-        out->nruns <= ZATEX_RUNS_CAP && out->nrules <= ZATEX_RULES_CAP &&
-        (out->nruns > 0 || out->nrules > 0)) {
-        zatex_err_key = zatex_key_of(tex, tex_len, display);
-        zatex_err_offset = out->err_offset;
-        zatex_err_code = out->err_code;
-        return ZATEX_FALLBACK;
-    }
     if (rc == 0) {
         uint32_t n = out->nruns < ZATEX_RUNS_CAP ? out->nruns : ZATEX_RUNS_CAP;
         if (zatex_negotiated_ex) {
@@ -764,8 +724,8 @@ static int zatex_layout_once(const char *tex, int tex_len, int display, ZatexLay
             for (uint32_t i = 0; i < n; i++) zatex_xscale[i] = 1000;
             zatex_has_color = 0;
         }
+        return ZATEX_OK;
     }
-    if (rc == 0) return ZATEX_OK;
     // Typed routing (issues #366/#377): latch the caller-identity failure
     // for the error-mark query, then branch — never one blind FALLBACK.
     zatex_err_key = zatex_key_of(tex, tex_len, display);
@@ -773,33 +733,16 @@ static int zatex_layout_once(const char *tex, int tex_len, int display, ZatexLay
     zatex_err_code = out->err_code;
     if (rc == 1) return ZATEX_UNSUPPORTED;
     if (rc == 6 || rc == 7) {
+        if (rc == 6 &&
+            out->nruns <= ZATEX_RUNS_CAP && out->nrules <= ZATEX_RULES_CAP &&
+            (out->nruns > 0 || out->nrules > 0))
+            return ZATEX_FALLBACK;
         // Overflow: zeroed or over-ceiling needs (issue #366). One
         // diagnostic per formula; the reader falls back literally.
         if (zatex_last_diag_key != zatex_err_key) {
             zatex_last_diag_key = zatex_err_key;
-            // Status + needs are numeric: three short decimal parts, no
-            // format call. Message text unchanged.
-            char nbuf[72];
-            int n = 0;
-            unsigned vals[3];
-            vals[0] = (unsigned)rc;
-            vals[1] = out->nruns;
-            vals[2] = out->nrules;
-            const char *seps[3] = { "read: math over engine ceilings (status ", ", need ", " runs/" };
-            for (int k = 0; k < 3; k++) {
-                const char *s = seps[k];
-                while (*s && n < (int)sizeof(nbuf) - 24) nbuf[n++] = *s++;
-                unsigned v = vals[k];
-                char rev[12];
-                int rn = 0;
-                if (v == 0) rev[rn++] = '0';
-                while (v > 0 && rn < (int)sizeof(rev)) { rev[rn++] = (char)('0' + v % 10); v /= 10; }
-                while (rn > 0 && n < (int)sizeof(nbuf) - 24) nbuf[n++] = rev[--rn];
-            }
-            const char *tail = " rules) — literal fallback";
-            while (*tail && n < (int)sizeof(nbuf) - 2) nbuf[n++] = *tail++;
-            nbuf[n] = '\0';
-            zatex_diag2(nbuf, NULL);
+            static const char msg[] = "read: math overflow — literal fallback\n";
+            (void)write(2, msg, sizeof(msg) - 1);
         }
         return ZATEX_OVERFLOW;
     }
@@ -853,7 +796,8 @@ int platform_math_size(const char *tex, int tex_len, int display, float font_px,
         st = zatex_layout_once(tex, tex_len, display, &lo);
         if (st == ZATEX_UNAVAILABLE && !zatex_missing_noticed) {
             zatex_missing_noticed = 1;
-            zatex_diag2("read: libzatex.dylib unavailable — math renders as source text; install to /usr/local/lib (see docs/engine.md)", NULL);
+            static const char msg[] = "read: libzatex.dylib unavailable (see docs/engine.md)\n";
+            (void)write(2, msg, sizeof(msg) - 1);
         }
         if (st == ZATEX_OK) {
             double s = (double)font_px / 1000.0;
@@ -997,14 +941,7 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
         CGContextScaleCTM(ctx, (CGFloat)((double)zatex_xscale[i] / 1000.0), -1.0);
         CGContextSetTextPosition(ctx, 0, 0);
         // n already bounded to 1024 by the loop guard above.
-        int64_t acc = 0;
-        for (uint32_t k = 0; k < n; k++) {
-            uint16_t g = zatex_glyphs[rn->glyph_start + k];
-            zatex_gbuf[k] = (CGGlyph)g;
-            zatex_pos[k] = CGPointMake((float)(acc * s_run), 0);
-            acc += zatex_advance(NULL, rn->font_id, g);
-        }
-        CTFontDrawGlyphs(rf, zatex_gbuf, zatex_pos, (CFIndex)n, ctx);
+        zatex_draw_run_glyphs(rf, ctx, rn, 0.0, 0.0, s_run);
         CGContextRestoreGState(ctx);
         CFRelease(rf);
     }
@@ -1014,8 +951,5 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
     // group change. Restoring ambient makes the leak self-healing (equal
     // colors need no prime, different ones re-prime).
     if (cur_w != ambient_w)
-        CGContextSetRGBFillColor(ctx, ((ambient_w >> 24) & 255) / 255.0,
-                                      ((ambient_w >> 16) & 255) / 255.0,
-                                      ((ambient_w >> 8) & 255) / 255.0,
-                                      (ambient_w & 255) / 255.0);
+        CGContextSetRGBFillColor(ctx, fr, fg, fb, fa);
 }

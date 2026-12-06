@@ -38,12 +38,16 @@ const renderer_tokens = [_]struct { name: []const u8, renderer: Renderer }{
     .{ .name = "puml", .renderer = .plantuml },
 };
 
-pub fn pluginRendererOf(info_token: []const u8) ?Renderer {
-    if (comptime core_options.plugin_stub) return null;
+noinline fn pluginRendererOfImpl(info_token: []const u8) ?Renderer {
     for (renderer_tokens) |e| {
         if (std.mem.eql(u8, info_token, e.name)) return e.renderer;
     }
     return null;
+}
+
+pub fn pluginRendererOf(info_token: []const u8) ?Renderer {
+    if (comptime core_options.plugin_stub) return null;
+    return pluginRendererOfImpl(info_token);
 }
 
 pub fn fenceHash(renderer: Renderer, source: []const u8) u64 {
@@ -69,7 +73,7 @@ fn rendererName(r: Renderer) []const u8 {
 /// std.fmt.bufPrint pulls the Io.Writer vtable into the ship binary
 /// (~0.6 KiB of __TEXT), so cold paths format by hand. Output is identical
 /// to "{x:0>16}".
-pub fn hex16(h: u64, out: *[16]u8) void {
+pub noinline fn hex16(h: u64, out: *[16]u8) void {
     var i: usize = 0;
     while (i < 16) : (i += 1) {
         const shift: u6 = @intCast((15 - i) * 4);
@@ -82,25 +86,16 @@ pub fn cachePath(cache_root: []const u8, renderer: Renderer, hash: u64, out: []u
     if (comptime core_options.plugin_stub) return null;
     var hex: [16]u8 = undefined;
     hex16(hash, &hex);
-    const name = rendererName(renderer);
-    const tail = "/read/plugins/";
-    const ext = ".png";
     // "<root>/read/plugins/<name>/<hex>.png"
-    const need = cache_root.len + tail.len + name.len + 1 + hex.len + ext.len;
+    const parts = [_][]const u8{ cache_root, "/read/plugins/", rendererName(renderer), "/", &hex, ".png" };
+    var need: usize = 0;
+    for (parts) |p| need += p.len;
     if (out.len < need) return null;
     var s: usize = 0;
-    @memcpy(out[s..][0..cache_root.len], cache_root);
-    s += cache_root.len;
-    @memcpy(out[s..][0..tail.len], tail);
-    s += tail.len;
-    @memcpy(out[s..][0..name.len], name);
-    s += name.len;
-    out[s] = '/';
-    s += 1;
-    @memcpy(out[s..][0..hex.len], hex[0..]);
-    s += hex.len;
-    @memcpy(out[s..][0..ext.len], ext);
-    s += ext.len;
+    for (parts) |p| {
+        @memcpy(out[s..][0..p.len], p);
+        s += p.len;
+    }
     return out[0..s];
 }
 
@@ -139,8 +134,7 @@ fn fenceInfoToken(doc: []const u8, line: simd.Line) []const u8 {
 /// matching `code_fence_end` (first one wins, mirroring the viewport and
 /// block-index folds). The info line itself is excluded. An unclosed fence
 /// runs to the last scanned line; an empty or non-fence index yields "".
-pub fn fenceSource(doc: []const u8, lines: []const simd.Line, fence_idx: usize) []const u8 {
-    if (comptime core_options.plugin_stub) return "";
+noinline fn fenceSourceImpl(doc: []const u8, lines: []const simd.Line, fence_idx: usize) []const u8 {
     if (fence_idx >= lines.len) return "";
     if (lines[fence_idx].block_type != .code_fence_start) return "";
     if (fence_idx + 1 >= lines.len) return "";
@@ -159,15 +153,24 @@ pub fn fenceSource(doc: []const u8, lines: []const simd.Line, fence_idx: usize) 
     return doc[start..end];
 }
 
+pub fn fenceSource(doc: []const u8, lines: []const simd.Line, fence_idx: usize) []const u8 {
+    if (comptime core_options.plugin_stub) return "";
+    return fenceSourceImpl(doc, lines, fence_idx);
+}
+
 /// True when any fenced block's first info token maps to a plugin renderer.
 /// Cheap pre-check so documents without plugin fences skip job collection.
-pub fn hasPluginFences(doc: []const u8, lines: []const simd.Line) bool {
-    if (comptime core_options.plugin_stub) return false;
+noinline fn hasPluginFencesImpl(doc: []const u8, lines: []const simd.Line) bool {
     for (lines) |line| {
         if (line.block_type != .code_fence_start) continue;
         if (pluginRendererOf(fenceInfoToken(doc, line)) != null) return true;
     }
     return false;
+}
+
+pub fn hasPluginFences(doc: []const u8, lines: []const simd.Line) bool {
+    if (comptime core_options.plugin_stub) return false;
+    return hasPluginFencesImpl(doc, lines);
 }
 
 /// Fill `jobs_out` with one `.queued` job per plugin fence, in document

@@ -44,6 +44,10 @@
 #include <stdio.h>
 #include <fontconfig/fontconfig.h>
 
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
+
 // ---------------------------------------------------------------------------
 // C ABI mirror (must match zatex.h / macos_zatex.m; _Static_asserts below).
 // ---------------------------------------------------------------------------
@@ -137,79 +141,65 @@ typedef uint32_t (*ZatexCapsFn)(void);
 #define ZATEX_CAP_NEED_COUNTS (1u << 2)
 #define ZATEX_CAP_ERR_CODE (1u << 3)
 
-static void *zatex_handle = NULL;
-static ZatexLayoutFn zatex_layout = NULL;
-static ZatexLayoutExFn zatex_layout_ex = NULL;
-static uint32_t zatex_engine_caps = 0;
-static int zatex_has_caps = 0;
-static int zatex_negotiated_ex = 0;
-static int zatex_tried_load = 0;
-static int zatex_missing_noticed = 0;
+#define ZATEX_FACE_SLOTS 16
 
-#define ZATEX_ADOPT(h, ok) do { \
-    ZatexLayoutFn fn = (ZatexLayoutFn)dlsym(h, "zatex_layout_utf8"); \
-    ok = (fn != NULL); \
-    if (ok) { \
-        zatex_handle = h; \
-        zatex_layout = fn; \
-        zatex_layout_ex = (ZatexLayoutExFn)dlsym(h, "zatex_layout_utf8_ex"); \
-        ZatexCapsFn cf = (ZatexCapsFn)dlsym(h, "zatex_capabilities"); \
-        zatex_engine_caps = 0; \
-        zatex_has_caps = 0; \
-        if (cf) { \
-            zatex_engine_caps = cf(); \
-            zatex_has_caps = 1; \
-        } \
-        zatex_negotiated_ex = zatex_layout_ex != NULL && \
-            (!zatex_has_caps || (zatex_engine_caps & ZATEX_CAP_X_SCALE) != 0); \
-    } \
-} while (0)
-
-// Engine search order: $READ_ZATEX_LIB (CI/test, absolute path from the
-// pinned submodule build) → exe-relative lib (installed layout) →
-// system path. dlopen only, never linked.
-static void zatex_try_load(void) {
-    if (zatex_tried_load) return;
-    zatex_tried_load = 1;
+static struct {
+    ZatexLayoutExFn layout_ex;
+    FT_Face face;
+    FT_Face faces[ZATEX_FACE_SLOTS];
+    uint64_t err_key;
+    uint64_t last_diag_key;
+    uint32_t err_offset;
+    int32_t err_code;
+    uint8_t tried_load;
+    uint8_t missing_noticed;
 #ifdef TEST_HOOKS
-    const char *td = getenv("ZATEX_TEST_DYLIB");
-    if (td && td[0]) {
-        void *th = dlopen(td, RTLD_NOW | RTLD_LOCAL);
-        if (th) {
-            int tok = 0;
-            ZATEX_ADOPT(th, tok);
-            if (!tok) dlclose(th);
-            else return;
-        }
-    }
+    ZatexLayoutFn layout;
+    uint32_t engine_caps;
+    uint32_t conform_ran;
+    int32_t conform_count;
+    uint8_t negotiated_ex;
+    uint8_t has_color;
 #endif
-    const char *env = getenv("READ_ZATEX_LIB");
-    if (env && env[0]) {
-        void *h = dlopen(env, RTLD_NOW | RTLD_LOCAL);
-        if (h) {
-            int ok = 0;
-            ZATEX_ADOPT(h, ok);
-            if (!ok) dlclose(h);
-            else return;
-        }
+} z;
+
+static int zatex_adopt_path(const char *p) {
+    if (!p || !p[0]) return 0;
+    void *h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+    if (!h) return 0;
+#ifdef TEST_HOOKS
+    ZatexLayoutFn fn = (ZatexLayoutFn)dlsym(h, "zatex_layout_utf8");
+    if (!fn) {
+        dlclose(h);
+        return 0;
     }
-    // Only the documented install path is probed (plus $READ_ZATEX_LIB
-    // above): production surfaces a minimal interface, never a
-    // search-path hunt (macos_zatex.m stance).
-    static const char *paths[] = {
-        "/usr/local/lib/libzatex.so",
-    };
-    for (unsigned k = 0; k < sizeof(paths) / sizeof(paths[0]); k++) {
-        void *h = dlopen(paths[k], RTLD_NOW | RTLD_LOCAL);
-        if (!h) continue;
-        int ok = 0;
-        ZATEX_ADOPT(h, ok);
-        if (!ok) {
-            dlclose(h);
-            continue;
-        }
-        return;
+    z.layout = fn;
+    z.layout_ex = (ZatexLayoutExFn)dlsym(h, "zatex_layout_utf8_ex");
+    ZatexCapsFn cf = (ZatexCapsFn)dlsym(h, "zatex_capabilities");
+    uint32_t caps = cf ? cf() : 0;
+    z.engine_caps = caps;
+    z.negotiated_ex = z.layout_ex != NULL && (!cf || (caps & ZATEX_CAP_X_SCALE) != 0);
+#else
+    ZatexLayoutExFn fn = (ZatexLayoutExFn)dlsym(h, "zatex_layout_utf8_ex");
+    if (!fn) {
+        dlclose(h);
+        return 0;
     }
+    z.layout_ex = fn;
+#endif
+    return 1;
+}
+
+// Engine search order: $READ_ZATEX_LIB (CI/test) → /usr/local/lib/libzatex.so.
+// dlopen only, never linked.
+static void zatex_try_load(void) {
+    if (z.tried_load) return;
+    z.tried_load = 1;
+#ifdef TEST_HOOKS
+    if (zatex_adopt_path(getenv("ZATEX_TEST_DYLIB"))) return;
+#endif
+    if (zatex_adopt_path(getenv("READ_ZATEX_LIB"))) return;
+    (void)zatex_adopt_path("/usr/local/lib/libzatex.so");
 }
 
 // ---------------------------------------------------------------------------
@@ -218,69 +208,44 @@ static void zatex_try_load(void) {
 // linux.c owns: g_ft (FT_Library), fb_face_for(cp, is_mono) (per-glyph
 // fontconfig fallback), blend_px, fill_rect_px, g_output_scale.
 
-static FT_Face zatex_face = NULL;
-
 static void zatex_ensure_face(void) {
-    if (zatex_face) return;
+    if (z.face) return;
     register_app_fonts();
     if (!g_ft) return;
-    // Probe codepoint in the math core (infix fraction slash): whatever
-    // face the fallback chain resolves for it becomes the math face, so
-    // glyph ids, advances, and draw pixels can never disagree.
-    zatex_face = fb_face_for(0x2215, 0);
+    // Probe codepoint in the math core (infix fraction slash).
+    z.face = fb_face_for(0x2215, 0);
 }
 
-// Per-font-id faces (the engine addresses styled alphabets by font id:
-// rm/mathit/bold/... map to Unicode math blocks the single fallback
-// face may not cover). Latin Modern Math covers them; the fontconfig
-// fallback chain resolves per codepoint otherwise. Unused slots stay
-// NULL and read as the base face (same "whatever covers math" stance
-// as body text; per-OS baselines absorb the difference).
-#define ZATEX_FACE_SLOTS 16
-static FT_Face zatex_faces[ZATEX_FACE_SLOTS];
+static FT_Face zatex_face_for(uint16_t font) {
+    return (font < ZATEX_FACE_SLOTS && font && z.faces[font]) ? z.faces[font] : z.face;
+}
+
 static uint16_t zatex_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
     (void)ctx;
     zatex_ensure_face();
-    if (!zatex_face) return 0;
-    if (cp > 0x10FFFF) return 0;
-    // Styled ids resolve their own face once (same fb_face_for probe
-    // discipline as the base face: U+2215 coverage proves a math face).
-    // A slot that resolves nothing reads as the base face — partial
-    // coverage degrades to base rendering instead of tofu.
-    FT_Face face = zatex_face;
-    if (font < ZATEX_FACE_SLOTS && font != 0) {
-        if (!zatex_faces[font]) {
-            // fb_face_for lives in linux.c (same TU via #include):
-            // resolve the requesting codepoint itself so styled
-            // alphabets land on a face that covers them.
+    if (!z.face || cp > 0x10FFFF) return 0;
+    FT_Face face = z.face;
+    if (font < ZATEX_FACE_SLOTS && font) {
+        if (!z.faces[font]) {
             FT_Face cand = fb_face_for(cp, 0);
-            zatex_faces[font] = cand ? cand : zatex_face;
+            z.faces[font] = cand ? cand : z.face;
         }
-        face = zatex_faces[font] ? zatex_faces[font] : zatex_face;
+        face = z.faces[font];
     }
-    // A codepoint with no mapping reports 0 (the engine's styled-glyph
-    // fallback path), never the .notdef stand-in: FT_Get_Char_Index
-    // answers 0 for missing.
     return (uint16_t)FT_Get_Char_Index(face, (FT_ULong)cp);
 }
 
-// Advance in thousandths of an em (engine unit), at the 100-unit face
-// the engine sizes per run (ZATEX_FONT_PX below mirrors macos_zatex.m).
-#define ZATEX_FONT_PX 100.0f
+// Advance in thousandths of an em (engine unit), at the 100-unit face.
+#define ZATEX_FONT_PX 100
 
 static int32_t zatex_advance(const void *ctx, uint16_t font, uint16_t glyph) {
     (void)ctx;
     zatex_ensure_face();
-    if (!zatex_face || glyph == 0) return 500;
-    // Advances come from the same per-font-id face the ids did (ids
-    // are face-local: measuring on another face misreads them).
-    FT_Face face = zatex_face;
-    if (font < ZATEX_FACE_SLOTS && font != 0 && zatex_faces[font]) face = zatex_faces[font];
-    if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)ZATEX_FONT_PX) != 0) return 500;
+    if (!z.face || glyph == 0) return 500;
+    FT_Face face = zatex_face_for(font);
+    if (FT_Set_Pixel_Sizes(face, 0, ZATEX_FONT_PX) != 0) return 500;
     if (FT_Load_Glyph(face, (FT_UInt)glyph, FT_LOAD_DEFAULT) != 0) return 500;
     // 26.6 fixed-point advance at 100px: * 10 / 64 = thousandths of an em.
-    // Zero-width glyphs (combining accents) report 0 like the file;
-    // load failures keep the 500 missing-glyph fallback.
     if (face->glyph->advance.x < 0) return 500;
     return (int32_t)(((int64_t)face->glyph->advance.x * 10 + 32) >> 6);
 }
@@ -303,26 +268,10 @@ static const ZatexMetrics zatex_metrics = {
 // Layout buffers (BSS; main thread only).
 // ---------------------------------------------------------------------------
 
-static ZatexRun zatex_runs[ZATEX_RUNS_CAP];
 static ZatexRule zatex_rules[ZATEX_RULES_CAP];
 static uint16_t zatex_glyphs[ZATEX_GLYPHS_CAP];
 static ZatexRunX zatex_runs_x[ZATEX_RUNS_CAP];
-static uint16_t zatex_xscale[ZATEX_RUNS_CAP];
-// Per-glyph advances in thousandths, filled by the layout post-pass for
-// every laid-out glyph id: draw reads the cache instead of re-measuring
-// (which would also thrash the face size between run_px and 100 mid-run).
 static int16_t zatex_adv_cache[ZATEX_GLYPHS_CAP];
-static uint32_t zatex_colors[ZATEX_RUNS_CAP];
-static int zatex_has_color = 0;
-#ifdef TEST_HOOKS
-static uint32_t zatex_conform_ran = 0;
-static int32_t zatex_conform_count = 0;
-#endif
-
-static uint64_t zatex_err_key = 0;
-static uint32_t zatex_err_offset = 0;
-static int32_t zatex_err_code = 0;
-static uint64_t zatex_last_diag_key = 0;
 
 static uint64_t zatex_key_of(const char *s, int n, int display) {
     uint64_t h = 0xcbf29ce484222325ULL;
@@ -330,85 +279,73 @@ static uint64_t zatex_key_of(const char *s, int n, int display) {
         h ^= (unsigned char)s[i];
         h *= 0x100000001b3ULL;
     }
-    h ^= display ? (uint64_t)1 : (uint64_t)0;
+    h ^= (uint64_t)(display != 0);
     h *= 0x100000001b3ULL;
     return h ? h : 1;
 }
 
+static void zatex_diag(const char *msg) {
+    fputs(msg, stderr);
+}
+
 static int zatex_layout_once(const char *tex, int tex_len, int display, ZatexLayout *out) {
-    if (!tex || tex_len <= 0 || tex_len > ZATEX_INPUT_CAP) return ZATEX_FALLBACK;
+    if (!tex || (uint32_t)(tex_len - 1) >= ZATEX_INPUT_CAP) return ZATEX_FALLBACK;
     zatex_try_load();
     zatex_ensure_face();
-    if (!zatex_layout || !zatex_face) return ZATEX_UNAVAILABLE;
-    // Bytes pass through raw (no normalization tables in-ship; ASCII is
-    // already NFC): the engine still reports typed Invalid with offset
-    // instead of a silent drop.
+#ifdef TEST_HOOKS
+    if (!z.layout || !z.face) return ZATEX_UNAVAILABLE;
     memset(out, 0, sizeof(*out));
-    // Space-pressure routing (issues #366/#378): status 6 with nonzero
-    // needs inside the ceilings routes to FALLBACK (same rule as
-    // macos_zatex.m — the double's NOSPACE script is in-ceiling on
-    // every call, so a re-issue could never satisfy it).
-    int32_t rc;
-    if (zatex_negotiated_ex)
-        rc = zatex_layout_ex(tex, (size_t)tex_len, display, &zatex_metrics,
+    int32_t rc = z.negotiated_ex
+        ? z.layout_ex(tex, (size_t)tex_len, display, &zatex_metrics,
+                      zatex_runs_x, ZATEX_RUNS_CAP, ZATEX_RUN_SIZE_CUR,
+                      zatex_rules, ZATEX_RULES_CAP,
+                      zatex_glyphs, ZATEX_GLYPHS_CAP, out)
+        : z.layout(tex, (size_t)tex_len, display, &zatex_metrics,
+                   (ZatexRun *)zatex_runs_x, ZATEX_RUNS_CAP, zatex_rules, ZATEX_RULES_CAP,
+                   zatex_glyphs, ZATEX_GLYPHS_CAP, out);
+#else
+    if (!z.layout_ex || !z.face) return ZATEX_UNAVAILABLE;
+    memset(out, 0, sizeof(*out));
+    int32_t rc = z.layout_ex(tex, (size_t)tex_len, display, &zatex_metrics,
                              zatex_runs_x, ZATEX_RUNS_CAP, ZATEX_RUN_SIZE_CUR,
                              zatex_rules, ZATEX_RULES_CAP,
                              zatex_glyphs, ZATEX_GLYPHS_CAP, out);
-    else
-        rc = zatex_layout(tex, (size_t)tex_len, display, &zatex_metrics,
-                          zatex_runs, ZATEX_RUNS_CAP, zatex_rules, ZATEX_RULES_CAP,
-                          zatex_glyphs, ZATEX_GLYPHS_CAP, out);
-    if (rc == 6) {
-        if (out->nruns <= ZATEX_RUNS_CAP && out->nrules <= ZATEX_RULES_CAP &&
-            (out->nruns > 0 || out->nrules > 0)) {
-            zatex_err_key = zatex_key_of(tex, tex_len, display);
-            zatex_err_offset = out->err_offset;
-            zatex_err_code = out->err_code;
-            return ZATEX_FALLBACK;
-        }
-    }
+#endif
     if (rc == 0) {
         uint32_t n = out->nruns < ZATEX_RUNS_CAP ? out->nruns : ZATEX_RUNS_CAP;
-        if (zatex_negotiated_ex) {
-            int any = 0;
-            for (uint32_t i = 0; i < n; i++) {
-                memcpy(&zatex_runs[i], &zatex_runs_x[i], sizeof(ZatexRun));
-                uint16_t xs = zatex_runs_x[i].x_scale;
-                zatex_xscale[i] = xs ? xs : 1000;
-                uint32_t c = zatex_runs_x[i].color;
-                zatex_colors[i] = c;
-                if (c) any = 1;
+#ifdef TEST_HOOKS
+        if (!z.negotiated_ex) {
+            for (int i = (int)n - 1; i >= 0; i--) {
+                ZatexRun tmp = ((ZatexRun *)zatex_runs_x)[i];
+                memcpy(&zatex_runs_x[i], &tmp, sizeof(ZatexRun));
+                zatex_runs_x[i].x_scale = 0;
+                zatex_runs_x[i].color = 0;
             }
-            zatex_has_color = any;
-        } else {
-            for (uint32_t i = 0; i < n; i++) zatex_xscale[i] = 1000;
-            zatex_has_color = 0;
         }
-        // Advance cache for the draw pass (per glyph id; ids repeat
-        // across runs, so re-measuring is pure waste — and measuring
-        // here keeps draw's face size untouched).
+        uint8_t any = 0;
+        for (uint32_t i = 0; i < n; i++) if (zatex_runs_x[i].color) any = 1;
+        z.has_color = any;
+#endif
         for (uint32_t i = 0; i < n; i++) {
-            ZatexRun *rn = &zatex_runs[i];
+            ZatexRunX *rn = &zatex_runs_x[i];
             if (rn->glyph_start + rn->glyph_count > ZATEX_GLYPHS_CAP) continue;
             for (uint32_t k = 0; k < rn->glyph_count; k++) {
-                uint16_t gl = zatex_glyphs[rn->glyph_start + k];
-                int32_t a = zatex_advance(NULL, rn->font_id, gl);
-                zatex_adv_cache[k + rn->glyph_start] = a > 32767 ? 32767 : (int16_t)a;
+                uint32_t idx = rn->glyph_start + k;
+                int32_t a = zatex_advance(NULL, rn->font_id, zatex_glyphs[idx]);
+                zatex_adv_cache[idx] = a > 32767 ? 32767 : (int16_t)a;
             }
         }
+        return ZATEX_OK;
     }
-    if (rc == 0) return ZATEX_OK;
-    zatex_err_key = zatex_key_of(tex, tex_len, display);
-    zatex_err_offset = out->err_offset;
-    zatex_err_code = out->err_code;
+    z.err_key = zatex_key_of(tex, tex_len, display);
+    z.err_offset = out->err_offset;
+    z.err_code = out->err_code;
     if (rc == 1) return ZATEX_UNSUPPORTED;
-    if (rc == 6 || rc == 7) {
-        // Overflow: zeroed or over-ceiling needs (same comment as
-        // macos_zatex.m).
-        if (zatex_last_diag_key != zatex_err_key) {
-            zatex_last_diag_key = zatex_err_key;
-            fprintf(stderr, "read: math over engine ceilings (status %d, need %u runs/%u rules) — literal fallback\n",
-                    rc, out->nruns, out->nrules);
+    if (rc == 7 || (rc == 6 && (out->nruns > ZATEX_RUNS_CAP || out->nrules > ZATEX_RULES_CAP ||
+                                !(out->nruns | out->nrules)))) {
+        if (z.last_diag_key != z.err_key) {
+            z.last_diag_key = z.err_key;
+            zatex_diag("read: math overflow\n");
         }
         return ZATEX_OVERFLOW;
     }
@@ -417,10 +354,10 @@ static int zatex_layout_once(const char *tex, int tex_len, int display, ZatexLay
 
 int platform_math_last_error(const char *tex, int tex_len, int display,
                              unsigned int *out_offset, int *out_code) {
-    if (!tex || tex_len <= 0 || zatex_err_key == 0) return 0;
-    if (zatex_key_of(tex, tex_len, display) != zatex_err_key) return 0;
-    if (out_offset) *out_offset = zatex_err_offset;
-    if (out_code) *out_code = zatex_err_code;
+    if (!tex || tex_len <= 0 || !z.err_key || zatex_key_of(tex, tex_len, display) != z.err_key)
+        return 0;
+    if (out_offset) *out_offset = z.err_offset;
+    if (out_code) *out_code = z.err_code;
     return 1;
 }
 
@@ -482,10 +419,10 @@ void platform_math_engine_info(unsigned int *version, unsigned int *use_ex,
                                unsigned int *conform_ran, int *conform_n,
                                unsigned int *caps) {
     if (version) *version = 0;
-    if (use_ex) *use_ex = zatex_negotiated_ex ? 1 : 0;
-    if (conform_ran) *conform_ran = zatex_conform_ran;
-    if (conform_n) *conform_n = zatex_conform_count;
-    if (caps) *caps = zatex_engine_caps;
+    if (use_ex) *use_ex = z.negotiated_ex ? 1 : 0;
+    if (conform_ran) *conform_ran = z.conform_ran;
+    if (conform_n) *conform_n = z.conform_count;
+    if (caps) *caps = z.engine_caps;
 }
 #endif
 
@@ -557,7 +494,7 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
     int pw = (int)((double)lo->width * s * q + 0.5);
     int ph = (int)(((double)lo->height_above + (double)lo->depth_below) * s * q + 0.5);
     // Larger than a working-set slice: draw direct every frame.
-    if (pw <= 0 || ph <= 0 || pw > 1024 || ph > 1024 || !zatex_face) return 0;
+    if (pw <= 0 || ph <= 0 || pw > 1024 || ph > 1024 || !z.face) return 0;
     unsigned char *slice = (unsigned char *)calloc((size_t)pw * ph, 1);
     if (!slice) return 0;
     // Formula-local origin maps to slice (0,0); blit re-adds snapped (x, y_top).
@@ -577,18 +514,17 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
         }
     }
     for (uint32_t i = 0; i < lo->nruns; i++) {
-        const ZatexRun *rn = &zatex_runs[i];
+        const ZatexRunX *rn = &zatex_runs_x[i];
         if (rn->glyph_count == 0 || rn->glyph_start + rn->glyph_count > ZATEX_GLYPHS_CAP) continue;
         // Same per-font-id face as the direct path (ids are face-local).
-        FT_Face face = zatex_face;
-        if (rn->font_id < ZATEX_FACE_SLOTS && rn->font_id != 0 && zatex_faces[rn->font_id])
-            face = zatex_faces[rn->font_id];
+        FT_Face face = zatex_face_for(rn->font_id);
         double run_px = (double)font_px * (double)rn->size_units / 1000.0 * q;
         if (run_px <= 0) continue;
         if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)(run_px + 0.5)) != 0) continue;
         // Stretched runs (issue #354): ink AND pen scale about the run
         // origin by x_scale/1000 (same recipe as the direct path).
-        double xs = (double)zatex_xscale[i] / 1000.0;
+        uint16_t xs_u = rn->x_scale ? rn->x_scale : 1000;
+        double xs = (double)xs_u / 1000.0;
         double bx = (double)rn->x * s2;
         double baseline = (double)rn->baseline_y * s2;
         double acc = 0.0;
@@ -630,18 +566,18 @@ int platform_math_size(const char *tex, int tex_len, int display, float font_px,
                        float *out_w, float *out_above, float *out_below) {
     float w = 0, above = 0, below = 0;
     int st = ZATEX_FALLBACK;
-    if (tex && tex_len > 0 && font_px > 0) {
+    if (font_px > 0) {
         ZatexLayout lo;
         st = zatex_layout_once(tex, tex_len, display, &lo);
-        if (st == ZATEX_UNAVAILABLE && !zatex_missing_noticed) {
-            zatex_missing_noticed = 1;
-            fprintf(stderr, "read: libzatex.so unavailable — math renders as source text (see docs/engine.md)\n");
+        if (st == ZATEX_UNAVAILABLE && !z.missing_noticed) {
+            z.missing_noticed = 1;
+            zatex_diag("read: libzatex.so unavailable\n");
         }
         if (st == ZATEX_OK) {
-            double s = (double)font_px / 1000.0;
-            w = (float)(lo.width * s);
-            above = (float)(lo.height_above * s);
-            below = (float)(lo.depth_below * s);
+            float s = font_px * 0.001f;
+            w = (float)(int32_t)lo.width * s;
+            above = (float)(int32_t)lo.height_above * s;
+            below = (float)(int32_t)lo.depth_below * s;
         }
     }
     if (out_w) *out_w = w;
@@ -656,10 +592,10 @@ int platform_math_size(const char *tex, int tex_len, int display, float font_px,
 void platform_draw_math(const char *tex, int tex_len, int display, float font_px,
                         float x, float y_top,
                         unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
-    if (!g_draw_px || !tex || tex_len <= 0 || font_px <= 0) return;
+    if (!g_draw_px || font_px <= 0) return;
     ZatexLayout lo;
     if (zatex_layout_once(tex, tex_len, display, &lo) != ZATEX_OK) return;
-    double s = (double)font_px / 1000.0;
+    float s = font_px * 0.001f;
     // Redirect to the active draw buffer (live canvas or headless scratch),
     // matching platform_draw_rect / draw_text_common in linux.c.
     unsigned char *saved_px = g_canvas_px;
@@ -672,7 +608,7 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
     // Painted formulas (issue #365) skip the cache and draw direct: one
     // white raster cannot tint two paints.
     extern float g_test_scale;
-    if (g_test_scale > 1.5f && tex_len <= ZATEX_ATLAS_TEX_CAP && !zatex_has_color) {
+    if (g_test_scale > 1.5f && tex_len <= ZATEX_ATLAS_TEX_CAP && !z.has_color) {
         uint64_t key = zatex_atlas_key(tex, tex_len, font_px, display);
         ZatexAtlasEntry *e = &zatex_atlas[key % ZATEX_ATLAS_CAP];
         int hl = tex_len < 8 ? tex_len : 8;
@@ -688,7 +624,7 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
         e->key = key;
         e->len = tex_len;
         memcpy(e->head, tex, (size_t)hl);
-        if (zatex_rasterize(e, &lo, s, font_px)) {
+        if (zatex_rasterize(e, &lo, (double)s, font_px)) {
             zatex_blit_cached(e, x, y_top, r, g, b, a);
             zatex_atlas_misses++;
             goto done;
@@ -697,72 +633,57 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
 #endif
     for (uint32_t i = 0; i < lo.nrules; i++) {
         ZatexRule *rl = &zatex_rules[i];
-        float rx = (float)(x + rl->x * s), ry = (float)(y_top + rl->y * s);
-        float rw = (float)(rl->w * s), rh = (float)(rl->h * s);
-        // Snap bar rows to device pixels (macos_zatex.m rule arm).
-        float y0 = floorf(ry + 0.5f), y1 = floorf(ry + rh + 0.5f);
-        if (y1 <= y0) y1 = y0 + 1.0f;
-        fill_rect_px(rx, y0, rw, y1 - y0, r, g, b, a);
+        float ry = y_top + (float)rl->y * s;
+        int y0 = (int)(ry + 0.5f), y1 = (int)(ry + (float)(int32_t)rl->h * s + 0.5f);
+        if (y1 <= y0) y1 = y0 + 1;
+        fill_rect_px(x + (float)rl->x * s, (float)y0, (float)(int32_t)rl->w * s, (float)(y1 - y0), r, g, b, a);
     }
-    if (!zatex_face) goto done;
     for (uint32_t i = 0; i < lo.nruns; i++) {
-        ZatexRun *rn = &zatex_runs[i];
+        ZatexRunX *rn = &zatex_runs_x[i];
         if (rn->glyph_count == 0 || rn->glyph_start + rn->glyph_count > ZATEX_GLYPHS_CAP) continue;
-        // Glyph ids are face-local: render on the same per-font-id
-        // face the ids and advances came from.
-        FT_Face face = zatex_face;
-        if (rn->font_id < ZATEX_FACE_SLOTS && rn->font_id != 0 && zatex_faces[rn->font_id])
-            face = zatex_faces[rn->font_id];
-        double run_px = (double)font_px * (double)rn->size_units / 1000.0;
-        if (run_px <= 0) continue;
-        if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)(run_px + 0.5)) != 0) continue;
-        double s_run = run_px / 1000.0;
-        // Stretched runs (issue #354): ink AND pen scale about the run
-        // origin by x_scale/1000 (zatex.h recipe); identity folds exact.
-        double xs = (double)zatex_xscale[i] / 1000.0;
-        double bx = (double)x + (double)rn->x * s;
-        double baseline = (double)y_top + (double)rn->baseline_y * s;
-        // Per-run paint (issue #365): ambient unless the run's own paint
-        // differs; rules above already rode ambient.
+        FT_Face face = zatex_face_for(rn->font_id);
+        float run_px = s * (float)rn->size_units;
+        if (run_px <= 0.0f) continue;
+        if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)(run_px + 0.5f)) != 0) continue;
+        float xs = (float)(rn->x_scale ? rn->x_scale : 1000) * 0.001f;
+        float step = run_px * 0.001f * xs;
+        float bx = x + (float)rn->x * s;
+        float baseline = y_top + (float)rn->baseline_y * s;
         unsigned char pr = r, pg = g, pb = b, pa = a;
-        if (zatex_has_color && zatex_colors[i]) {
-            uint32_t c = zatex_colors[i];
+        if (rn->color) {
+            uint32_t c = rn->color;
             pr = (unsigned char)(c >> 24); pg = (unsigned char)((c >> 16) & 255);
             pb = (unsigned char)((c >> 8) & 255); pa = (unsigned char)(c & 255);
         }
-        // Clip bounds hoisted to row/col ranges (drawn formulas are
-        // small; the per-pixel check costs more than it saves).
-        double acc = 0.0;
+        int acc = 0;
         for (uint32_t k = 0; k < rn->glyph_count; k++) {
-            uint16_t gl = zatex_glyphs[rn->glyph_start + k];
-            int32_t adv = zatex_adv_cache[rn->glyph_start + k];
-            if (FT_Load_Glyph(face, (FT_UInt)gl, FT_LOAD_RENDER) != 0) {
-                acc += adv;
-                continue;
-            }
-            FT_Bitmap *bm = &face->glyph->bitmap;
-            int dx = (int)(bx + acc * s_run * xs + 0.5) + face->glyph->bitmap_left;
-            int dy = (int)(baseline - face->glyph->bitmap_top + 0.5);
-            int c0 = 0, c1 = (int)bm->width, r0 = 0, r1 = (int)bm->rows;
-            if (dx < g_clip_x0) c0 = (int)(g_clip_x0 - dx);
-            if (dy < g_clip_y0) r0 = (int)(g_clip_y0 - dy);
-            if (dx + c1 > g_clip_x1) c1 = (int)(g_clip_x1 - dx);
-            if (dy + r1 > g_clip_y1) r1 = (int)(g_clip_y1 - dy);
-            if (c0 < 0) c0 = 0;
-            if (r0 < 0) r0 = 0;
-            if (c1 > (int)bm->width) c1 = (int)bm->width;
-            if (r1 > (int)bm->rows) r1 = (int)bm->rows;
-            for (int row = r0; row < r1; row++) {
-                for (int col = c0; col < c1; col++) {
-                    unsigned char cov = bm->buffer[row * bm->pitch + col];
-                    if (!cov) continue;
-                    unsigned eff = (unsigned)cov * pa / 255;
-                    blend_px(dx + col, dy + row, pr, pg, pb, (unsigned char)eff);
+            uint32_t idx = rn->glyph_start + k;
+            int adv = zatex_adv_cache[idx];
+            if (FT_Load_Glyph(face, (FT_UInt)zatex_glyphs[idx], FT_LOAD_RENDER) == 0) {
+                FT_Bitmap *bm = &face->glyph->bitmap;
+                int dx = (int)(bx + (float)acc * step + 0.5f) + face->glyph->bitmap_left;
+                int dy = (int)(baseline - (float)face->glyph->bitmap_top + 0.5f);
+                int c0 = dx < g_clip_x0 ? (int)(g_clip_x0 - dx) : 0;
+                int r0 = dy < g_clip_y0 ? (int)(g_clip_y0 - dy) : 0;
+                int c1 = (int)bm->width, r1 = (int)bm->rows;
+                if (dx + c1 > g_clip_x1) c1 = (int)(g_clip_x1 - dx);
+                if (dy + r1 > g_clip_y1) r1 = (int)(g_clip_y1 - dy);
+                for (int row = r0; row < r1; row++) {
+                    for (int col = c0; col < c1; col++) {
+                        unsigned char cov = bm->buffer[row * bm->pitch + col];
+                        if (cov) blend_px(dx + col, dy + row, pr, pg, pb, (unsigned char)((unsigned)cov * pa / 255));
+                    }
                 }
             }
             acc += adv;
         }
     }
+#ifdef TEST_HOOKS
 done:
+#endif
     g_canvas_px = saved_px; g_win_w = saved_w; g_win_h = saved_h;
 }
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif
