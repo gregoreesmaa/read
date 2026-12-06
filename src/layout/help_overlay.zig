@@ -52,6 +52,7 @@ pub const BINDINGS: []const Binding = &.{
     .{ .key = null, .label = "Cmd+A", .desc = "Select all text in document", .action = .native },
     .{ .key = null, .label = "Cmd+O", .desc = "Open file…", .action = .native },
     .{ .key = null, .label = "Cmd+F", .desc = "Find in document", .action = .native },
+    .{ .key = null, .label = "Cmd+J", .desc = "Toggle outline", .action = .native },
 };
 
 /// Table lookup for the key handler. Null when the key has no binding.
@@ -89,21 +90,22 @@ pub fn emitOverlay(
 ) usize {
     const n_rows = BINDINGS.len;
     var label_w: f32 = 0.0;
-    var row_w: f32 = 0.0;
+    var desc_w: f32 = 0.0;
     for (BINDINGS) |b| {
         const lw = layout.measureTextEx(b.label, OVERLAY_FONT_SIZE, true, false, false, false);
         if (lw > label_w) label_w = lw;
         const dw = layout.measureTextEx(b.desc, OVERLAY_FONT_SIZE, false, false, false, false);
-        const w = lw + OVERLAY_LABEL_GAP + dw;
-        if (w > row_w) row_w = w;
+        if (dw > desc_w) desc_w = dw;
     }
+    const row_w = label_w + OVERLAY_LABEL_GAP + desc_w;
     const title_text = "Keyboard shortcuts  ( ? / Esc to dismiss )";
     const title_w = layout.measureTextEx(title_text, OVERLAY_TITLE_SIZE, true, false, false, false);
 
     var card_w = @max(row_w, title_w) + OVERLAY_PAD_X * 2.0;
     card_w = @min(card_w, @max(0.0, view_w - 32.0));
-    const card_h = OVERLAY_PAD_Y * 2.0 + OVERLAY_TITLE_SIZE * 1.75 +
+    var card_h = OVERLAY_PAD_Y * 2.0 + OVERLAY_TITLE_SIZE * 1.75 +
         OVERLAY_TITLE_GAP + @as(f32, @floatFromInt(n_rows)) * OVERLAY_LINE_H;
+    card_h = @min(card_h, @max(0.0, view_h - 32.0));
     const card_x = (view_w - card_w) * 0.5;
     const card_y = (view_h - card_h) * 0.5;
 
@@ -137,8 +139,10 @@ pub fn emitOverlay(
         count += 1;
     }
     var row_y = card_y + OVERLAY_PAD_Y + OVERLAY_TITLE_SIZE * 1.75 + OVERLAY_TITLE_GAP;
+    const max_row_bottom = card_y + card_h - OVERLAY_PAD_Y + 0.5;
     for (BINDINGS) |b| {
         if (count + 2 > commands.len) break;
+        if (row_y + OVERLAY_LINE_H > max_row_bottom) break;
         const lw = layout.measureTextEx(b.label, OVERLAY_FONT_SIZE, true, false, false, false);
         const dw = layout.measureTextEx(b.desc, OVERLAY_FONT_SIZE, false, false, false, false);
         commands[count] = .{
@@ -231,7 +235,7 @@ test "help overlay: actionFor lookup" {
 test "help overlay: geometry centered and inside viewport, both themes" {
     const themes = [_]layout.Theme{ layout.Theme.dark, layout.Theme.light };
     for (themes) |theme| {
-        var cmds: [32]layout.DrawCommand = undefined;
+        var cmds: [64]layout.DrawCommand = undefined;
         const n = emitOverlay(&cmds, 1200.0, 900.0, theme);
         try std.testing.expectEqual(3 + 2 * BINDINGS.len, n);
         // Dim covers the viewport.
@@ -258,6 +262,7 @@ test "help overlay: geometry centered and inside viewport, both themes" {
             // Rows sit inside the card, strictly top-to-bottom.
             try std.testing.expect(cmds[row].rect.x >= card.x);
             try std.testing.expect(cmds[row].rect.x + cmds[row].rect.w <= card.x + card.w + 1.0);
+            try std.testing.expect(cmds[row + 1].rect.x + cmds[row + 1].rect.w <= card.x + card.w + 1.0);
             try std.testing.expect(cmds[row].rect.y >= card.y);
             try std.testing.expect(cmds[row + 1].rect.y == cmds[row].rect.y);
             if (row > 3) try std.testing.expect(cmds[row].rect.y > cmds[row - 2].rect.y);
@@ -267,12 +272,14 @@ test "help overlay: geometry centered and inside viewport, both themes" {
 }
 
 test "help overlay: tiny viewport clamps the card inside" {
-    var cmds: [32]layout.DrawCommand = undefined;
+    var cmds: [64]layout.DrawCommand = undefined;
     const n = emitOverlay(&cmds, 200.0, 150.0, layout.Theme.dark);
     try std.testing.expect(n > 3);
     const card = cmds[1].rect;
     try std.testing.expect(card.w <= 200.0 - 32.0 + 0.01);
+    try std.testing.expect(card.h <= 150.0 - 32.0 + 0.01);
     try std.testing.expect(card.x >= 0.0);
+    try std.testing.expect(card.y >= 0.0);
 }
 
 test "help overlay: short buffer truncates rows without overflow" {

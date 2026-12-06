@@ -184,18 +184,13 @@ test "mmap: MADV_DONTNEED release keeps mapping readable (volatile, not free)" {
     const row = "# Heading row for release test with padding text 0123456789\nBody text row for the memory pressure discipline check.\n";
     const rows = 4096; // ~440KB, well above the 64KB advise threshold
 
-    const fd = try std.posix.openat(
-        std.posix.AT.FDCWD,
-        fname,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
-        0o644,
-    );
+    var file = try std.Io.Dir.cwd().createFile(std.testing.io, fname, .{});
     var w: usize = 0;
     while (w < rows) : (w += 1) {
-        _ = std.c.write(fd, row.ptr, row.len);
+        try file.writeStreamingAll(std.testing.io, row);
     }
-    _ = std.c.close(fd);
-    defer _ = std.c.unlink(fname);
+    file.close(std.testing.io);
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, fname) catch {};
 
     var mapped = try mmap.MappedFile.open(fname);
     defer mapped.close();

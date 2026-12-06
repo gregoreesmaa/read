@@ -13,6 +13,9 @@
 | `i` | Toggle remote images (privacy, see [privacy.md](privacy.md)) |
 | `?` | Toggle keyboard-shortcut cheat sheet |
 | `Esc` | Dismiss cheat sheet |
+| `Cmd+O` | Open Markdown file |
+| `Cmd+F` | Find in document |
+| `Cmd+J` | Toggle document outline |
 | `Cmd+C` | Copy selection to system clipboard |
 | `Cmd+A` | Select all text in document |
 | `q` | Quit |

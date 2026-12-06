@@ -83,12 +83,13 @@ jobs:
           ditto -c -k --keepParent zig-out/bin/read /tmp/notarize-bin.zip
           xcrun notarytool submit /tmp/notarize-bin.zip --wait \
             --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID"
-          xcrun stapler staple zig-out/bin/read
+          # Note: xcrun stapler only supports bundles/installers (.app/.dmg/.pkg),
+          # not standalone Mach-O binaries; Gatekeeper verifies the CLI online.
           ditto -c -k --keepParent zig-out/Read.app /tmp/notarize-app.zip
           xcrun notarytool submit /tmp/notarize-app.zip --wait \
             --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID"
           xcrun stapler staple zig-out/Read.app
-          echo "notarized + stapled (binary and app bundle)"
+          echo "notarized (binary + app bundle); stapled (app bundle)"
 
       - name: Package, checksum, changelog
         run: |
@@ -113,7 +114,7 @@ jobs:
             echo
             echo "Checksum (sha256):"
             cat "dist/$DIST.tar.gz.sha256"
-            if [ "$HAS_APPLE_ID" != 'true' ]; then
+            if [ "$HAS_SIGN_IDENTITY" != 'true' ]; then
               echo
               echo "Note: built without Apple signing secrets, so this artifact is"
               echo "unsigned (Gatekeeper will block it on other Macs until a signed"
@@ -122,10 +123,26 @@ jobs:
           } > dist/NOTES.md
           cat dist/NOTES.md
 
-      - name: Homebrew formula bump gate (issue #369)
+      - name: Homebrew formula check (issue #369)
         run: |
           DIST="read-$TAG-macos-arm64"
-          sh scripts/check_homebrew_formula.sh "$TAG" "dist/$DIST.tar.gz" "dist/$DIST.tar.gz.sha256"
+          RB="homebrew/read.rb"
+          VER="${TAG#v}"
+          version=$(sed -n 's/^[[:space:]]*version "\(.*\)".*/\1/p' "$RB" | head -n 1)
+          url=$(sed -n 's/^[[:space:]]*url "\(.*\)".*/\1/p' "$RB" | head -n 1)
+          sha=$(sed -n 's/^[[:space:]]*sha256 "\(.*\)".*/\1/p' "$RB" | head -n 1)
+          [ "$version" = "$VER" ] || { echo "FAIL: $RB version \"$version\" != \"$VER\"" >&2; exit 1; }
+          case "$url" in
+            *"$TAG"*) ;;
+            *) echo "FAIL: $RB url \"$url\" does not contain \"$TAG\"" >&2; exit 1 ;;
+          esac
+          (cd dist && shasum -a 256 -c "$DIST.tar.gz.sha256")
+          want=$(awk '{print $1}' "dist/$DIST.tar.gz.sha256")
+          echo "PASS: $RB matches $TAG (version + url)"
+          echo "Computed tarball sha256: $want"
+          if [ "$sha" != "$want" ]; then
+            echo "::warning::homebrew/read.rb sha256 ($sha) differs from built tarball ($want); update homebrew/read.rb post-release."
+          fi
 
       - name: Publish GitHub release
         env:

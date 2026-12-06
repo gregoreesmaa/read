@@ -1,4 +1,23 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+fn monotonicNs() i128 {
+    if (builtin.os.tag == .windows) {
+        const win32 = struct {
+            extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) i32;
+            extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) i32;
+        };
+        var count: i64 = 0;
+        var freq: i64 = 1;
+        _ = win32.QueryPerformanceCounter(&count);
+        _ = win32.QueryPerformanceFrequency(&freq);
+        return @divTrunc(@as(i128, count) * 1_000_000_000, freq);
+    } else {
+        var ts: std.posix.timespec = undefined;
+        _ = std.posix.system.clock_gettime(.MONOTONIC, &ts);
+        return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+    }
+}
 
 pub const mmap = @import("core/mmap.zig");
 pub const simd = @import("hot");
@@ -129,14 +148,10 @@ test "microsecond benchmark on 50,000 lines" {
 
     var in_fence: simd.FenceState = .{};
 
-    var ts_start: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.MONOTONIC, &ts_start);
+    const start_ns = monotonicNs();
     const count = simd.scanLines(mem, line_entries, &in_fence);
-    var ts_end: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.MONOTONIC, &ts_end);
+    const end_ns = monotonicNs();
 
-    const start_ns = @as(i128, ts_start.sec) * 1_000_000_000 + ts_start.nsec;
-    const end_ns = @as(i128, ts_end.sec) * 1_000_000_000 + ts_end.nsec;
     const elapsed_ns = end_ns - start_ns;
     const elapsed_us = @divTrunc(elapsed_ns, 1_000);
     const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
@@ -148,7 +163,7 @@ test "microsecond benchmark on 50,000 lines" {
         elapsed_us,
         elapsed_ms,
     });
-    const bytes_per_sec = (@as(f64, @floatFromInt(mem.len)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1e9)) / (1024.0 * 1024.0 * 1024.0);
+    const bytes_per_sec = (@as(f64, @floatFromInt(mem.len)) / (@as(f64, @floatFromInt(@max(elapsed_ns, 1))) / 1e9)) / (1024.0 * 1024.0 * 1024.0);
     std.debug.print("Throughput: {d:.2} GB/s\n", .{bytes_per_sec});
     std.debug.print("=========================\n", .{});
 
@@ -164,16 +179,9 @@ test "mmap mapped file read and parse" {
         \\Zero allocations on the hot path.
     ;
 
-    // Write a temporary file using direct posix syscalls
-    const fd = try std.posix.openat(
-        std.posix.AT.FDCWD,
-        test_filename,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
-        0o644,
-    );
-    _ = std.c.write(fd, test_content.ptr, test_content.len);
-    _ = std.c.close(fd);
-    defer _ = std.c.unlink(test_filename);
+    // Write a temporary file using portable Zig I/O
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = test_filename, .data = test_content });
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, test_filename) catch {};
 
     // Map the file
     var mapped = try mmap.MappedFile.open(test_filename);
@@ -227,8 +235,7 @@ test "virtualized layout performance on 50,000 lines" {
         .scroll_y = 500.0, // Scrolled into the document
     };
 
-    var ts_start: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.MONOTONIC, &ts_start);
+    const start_ns = monotonicNs();
 
     const cmd_count = layout.layoutViewport(
         mem,
@@ -237,11 +244,8 @@ test "virtualized layout performance on 50,000 lines" {
         &commands,
     );
 
-    var ts_end: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.MONOTONIC, &ts_end);
+    const end_ns = monotonicNs();
 
-    const start_ns = @as(i128, ts_start.sec) * 1_000_000_000 + ts_start.nsec;
-    const end_ns = @as(i128, ts_end.sec) * 1_000_000_000 + ts_end.nsec;
     const elapsed_ns = end_ns - start_ns;
     const elapsed_us = @divTrunc(elapsed_ns, 1_000);
 

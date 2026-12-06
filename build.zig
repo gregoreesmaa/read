@@ -202,9 +202,10 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    // Post-link `strip -x` on the ship binary (Darwin, non-Debug only).
-    // Set inside the Darwin block; wired to the install below.
-    var strip_ship: ?*std.Build.Step.Run = null;
+    // Post-link `strip -x -o` on the ship binary (Darwin, non-Debug only).
+    // Writes to a separate cache output instead of mutating exe's emitted
+    // binary in place; wired to the install below.
+    var stripped_ship: ?std.Build.LazyPath = null;
     if (target.result.os.tag.isDarwin()) {
         // -Oz for the ship platform-glue TU, -Os for the test TU: the
         // glue's cost is dominated by CoreText/CG/UIColor calls, while the
@@ -250,13 +251,12 @@ pub fn build(b: *std.Build) void {
         // linker's own strip leaves ~238 local symbols (OUTLINED_FUNCTION_*,
         // EH/data locals); -x drops them while keeping dynamic symbols, for
         // ~9 KB of file. Never applied to read-test or Debug (backtraces).
-        // (wired to install_exe below: exe -> strip -> copy, so the
-        // installed file is always the stripped one.)
+        // (wired to install below: exe -> strip -o -> install, without mutating
+        // exe.getEmittedBin() in .zig-cache.)
         if (optimize != .Debug) {
-            const s = b.addSystemCommand(&.{ "strip", "-x" });
+            const s = b.addSystemCommand(&.{ "strip", "-x", "-o" });
+            stripped_ship = s.addOutputFileArg(if (plugin_stub) "read-noplugins" else "read");
             s.addFileArg(exe.getEmittedBin());
-            s.step.dependOn(&exe.step);
-            strip_ship = s;
         }
         // Ship glue TU diet (AGENTS.md §1: < 200 KiB), behavior-neutral
         // trims only:
@@ -305,15 +305,20 @@ pub fn build(b: *std.Build) void {
         // release scripts take an explicit binary path; nothing globs twin/).
         // read-test is deliberately NOT installed here so a twin build can
         // never clobber the real hooks binary beside the ship binary.
-        const install_exe = if (plugin_stub)
-            b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "twin" } } })
-        else
-            b.addInstallArtifact(exe, .{});
+        if (stripped_ship) |stripped| {
+            const install_exe = if (plugin_stub)
+                b.addInstallFileWithDir(stripped, .{ .custom = "twin" }, "read-noplugins")
+            else
+                b.addInstallFileWithDir(stripped, .bin, "read");
+            b.getInstallStep().dependOn(&install_exe.step);
+        } else {
+            const install_exe = if (plugin_stub)
+                b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "twin" } } })
+            else
+                b.addInstallArtifact(exe, .{});
+            b.getInstallStep().dependOn(&install_exe.step);
+        }
         if (!plugin_stub) b.installArtifact(exe_test);
-        // Serialize strip before the install copy (sibling steps under the
-        // install step otherwise race: the copy could read pre-strip bytes).
-        if (strip_ship) |s| install_exe.step.dependOn(&s.step);
-        b.getInstallStep().dependOn(&install_exe.step);
 
         // This creates a top level step. Top level steps have a name and can be
         // invoked by name when running `zig build` (e.g. `zig build run`).

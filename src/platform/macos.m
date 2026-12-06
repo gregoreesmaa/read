@@ -6,6 +6,7 @@
 #include <spawn.h> // posix_spawnp: no NSTask/threads/timers (audit-safe)
 #include <sys/wait.h> // waitpid/WNOHANG/WIFEXITED for the reap drain
 #include <sys/stat.h> // outfile validation (exists + nonzero + mtime)
+#include <sys/mman.h> // mmap for demand-paged glyph atlas (0 RSS for untouched shelves)
 #include <time.h> // start stamp for the mtime check
 #include <unistd.h> // access/unlink
 #include <crt_externs.h> // _NSGetEnviron: children inherit our environment
@@ -76,10 +77,13 @@ static NSURL* read_drop_url(id sender); // defined at end-of-file (#43)
 static int image_url_is_remote(NSString* s); // defined at end-of-file
 static NSURLSession* image_session(void); // defined at end-of-file
 static int image_path_exists_joined(const char* dir, NSString* rel); // ditto
+static BOOL url_scheme_allowed(NSURL* nsurl); // defined at end-of-file
+static void apply_panel_appearance(NSPanel* panel); // defined at end-of-file
 // Heading outline picker (#48): C core at end-of-file. Trivial wrappers
 // are inlined into the delegate methods below (a call costs more than the
 // body here); tentative definitions merge with the real ones at EOF.
 static int g_outline_row_count;
+static NSPanel* g_outline_panel;
 static NSSearchField* g_outline_search;
 static NSTableView* g_outline_table;
 // Find bar (#42): panel core lives at end-of-file (SIZE NOTE); tentative
@@ -110,7 +114,7 @@ typedef struct {
     int line_index;
 } QuadTextRecord;
 
-#define MAX_QUAD_RECORDS 16384
+#define MAX_QUAD_RECORDS 2048
 static QuadTextRecord g_text_records[MAX_QUAD_RECORDS];
 static int g_text_record_count = 0;
 
@@ -513,10 +517,14 @@ static void shape_drop_raster(ShapedEntry* e) {
 // flush drops them too — defined in macos_zatex.m (or its stub twin),
 // forward declared here to keep the hook at the flush site.
 void zatex_drop_math_rasters(void);
-// Generational flush: wipe pixels, reset cursor, keep shaped lines cached
-// (they re-rasterize lazily via the aw==0 sentinel).
+// Generational flush: wipe only used rows (keeps untouched mmap pages at 0 RSS),
+// reset cursor, keep shaped lines cached (they re-rasterize lazily via aw==0).
 static void atlas_flush(void) {
-    if (g_atlas_px) memset(g_atlas_px, 0, (size_t)ATLAS_PX * ATLAS_PX);
+    if (g_atlas_px) {
+        int used_rows = g_atlas_y + g_atlas_shelf_h;
+        if (used_rows > ATLAS_PX) used_rows = ATLAS_PX;
+        if (used_rows > 0) memset(g_atlas_px, 0, (size_t)used_rows * ATLAS_PX);
+    }
     g_atlas_x = g_atlas_y = g_atlas_shelf_h = 0;
     for (int i = 0; i < SHAPE_CACHE_CAP; i++) shape_drop_raster(&g_shape_cache[i]);
     zatex_drop_math_rasters();
@@ -528,8 +536,10 @@ static void atlas_flush(void) {
 
 static void atlas_ensure(void) {
     if (g_atlas_ctx) return;
-    g_atlas_px = (unsigned char*)calloc((size_t)ATLAS_PX * ATLAS_PX, 1);
-    if (!g_atlas_px) return;
+    void* p = mmap(NULL, (size_t)ATLAS_PX * ATLAS_PX, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return;
+    g_atlas_px = (unsigned char*)p;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
     g_atlas_ctx = CGBitmapContextCreate(g_atlas_px, ATLAS_PX, ATLAS_PX, 8,
                                         ATLAS_PX, cs,
@@ -1169,18 +1179,24 @@ static void paint_copy_button(CGContextRef ctx) {
             float btn_x = b->x + b->w - btn_w - 8.0f;
             float btn_y = b->y + 8.0f;
 
-            // Background pill
+            // Background pill (theme-aware)
+            BOOL dark = (g_synced_theme_dark != 0);
             NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(btn_x, btn_y, btn_w, btn_h) xRadius:5.0 yRadius:5.0];
-            [[NSColor colorWithCalibratedRed:0.20 green:0.22 blue:0.26 alpha:0.95] setFill];
+            [(dark ? [NSColor colorWithCalibratedRed:0.20 green:0.22 blue:0.26 alpha:0.95]
+                   : [NSColor colorWithCalibratedRed:0.94 green:0.95 blue:0.96 alpha:0.95]) setFill];
             [path fill];
-            [[NSColor colorWithCalibratedRed:0.35 green:0.38 blue:0.45 alpha:0.8] setStroke];
+            [(dark ? [NSColor colorWithCalibratedRed:0.35 green:0.38 blue:0.45 alpha:0.8]
+                   : [NSColor colorWithCalibratedRed:0.76 green:0.78 blue:0.82 alpha:0.9]) setStroke];
             [path setLineWidth:1.0];
             [path stroke];
 
             // Text
             NSString* label = is_copied ? @"Copied!" : @"Copy";
-            NSColor* textColor = is_copied ? [NSColor colorWithCalibratedRed:0.3 green:0.85 blue:0.4 alpha:1.0] :
-                                             [NSColor colorWithCalibratedRed:0.85 green:0.88 blue:0.92 alpha:1.0];
+            NSColor* textColor = is_copied
+                ? (dark ? [NSColor colorWithCalibratedRed:0.30 green:0.85 blue:0.40 alpha:1.0]
+                        : [NSColor colorWithCalibratedRed:0.12 green:0.55 blue:0.24 alpha:1.0])
+                : (dark ? [NSColor colorWithCalibratedRed:0.85 green:0.88 blue:0.92 alpha:1.0]
+                        : [NSColor colorWithCalibratedRed:0.18 green:0.20 blue:0.24 alpha:1.0]);
             NSDictionary* attrs = @{
                 NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
                 NSForegroundColorAttributeName: textColor,
@@ -1642,9 +1658,14 @@ static void paint_copy_button(CGContextRef ctx) {
 - (void)openClickedLink:(NSMenuItem *)sender {
     NSString* urlStr = sender.representedObject;
     if (urlStr) {
-        NSURL* url = [NSURL URLWithString:urlStr];
-        if (url) [[NSWorkspace sharedWorkspace] openURL:url];
-        mark_link_visited([urlStr UTF8String]);
+        const char* utf8 = [urlStr UTF8String];
+        if (utf8 && g_callbacks.on_link) {
+            g_callbacks.on_link(utf8, (int)strlen(utf8));
+        } else {
+            NSURL* url = [NSURL URLWithString:urlStr];
+            if (url_scheme_allowed(url)) [[NSWorkspace sharedWorkspace] openURL:url];
+        }
+        mark_link_visited(utf8);
     }
 }
 
@@ -1832,18 +1853,18 @@ static NSString* selected_text_string(void) {
                 float left_x = fminf(top_vx, bot_vx);
                 float right_x = fmaxf(top_vx, bot_vx);
                 if (rec->x + rec->w < left_x || rec->x > right_x) continue;
-                c_start = get_char_index_at_x(rec, left_x - rec->x);
-                c_end = get_char_index_at_x(rec, right_x - rec->x);
+                c_start = utf16_to_utf8(rec->text, rec->len, get_char_index_at_x(rec, left_x - rec->x));
+                c_end = utf16_to_utf8(rec->text, rec->len, get_char_index_at_x(rec, right_x - rec->x));
             } else if (is_first_line) {
                 float start_x = top_vx;
                 if (rec->x + rec->w < start_x) continue;
-                c_start = get_char_index_at_x(rec, start_x - rec->x);
+                c_start = utf16_to_utf8(rec->text, rec->len, get_char_index_at_x(rec, start_x - rec->x));
                 c_end = rec->len;
             } else if (is_last_line) {
                 float end_x = bot_vx;
                 if (rec->x > end_x) continue;
                 c_start = 0;
-                c_end = get_char_index_at_x(rec, end_x - rec->x);
+                c_end = utf16_to_utf8(rec->text, rec->len, get_char_index_at_x(rec, end_x - rec->x));
             } else {
                 c_start = 0;
                 c_end = rec->len;
@@ -1901,6 +1922,8 @@ static NSString* selected_text_string(void) {
         CGFloat dx = [event scrollingDeltaX];
         CGFloat dy = [event scrollingDeltaY];
         if (![event hasPreciseScrollingDeltas]) {
+            if (dx == 0.0) dx = [event deltaX];
+            if (dy == 0.0) dy = [event deltaY];
             dx *= 20.0;
             dy *= 20.0;
         }
@@ -1920,6 +1943,10 @@ static NSString* selected_text_string(void) {
         DBGLOG("EV scroll t=%llu dx=%.1f dy=%.1f hover=%d phase=%lu mom=%lu", dbg_t_ms(), dx, dy, hovered_block_id,
             (unsigned long)phase, (unsigned long)momentum);
 #endif
+        if (dx != 0.0 || dy != 0.0) {
+            [self setNeedsDisplay:YES];
+        }
+        return;
     }
     [self setNeedsDisplay:YES];
 }
@@ -1966,10 +1993,14 @@ int platform_test_key_plain(unsigned long flags) {
         // routing below like any other unbound Cmd combo (dropped).
     }
 
-    // Modified combos never reach plain bindings (#32): Cmd combos returned
-    // above; Ctrl/Alt/Cmd+Shift fall through to here and must be dropped.
-    if ([chars length] > 0 && key_combo_plain(flags)) {
-        unichar c = [chars characterAtIndex:0];
+    // Up/Down arrow keys (docs/keys.md: k/Up scroll up 40px, j/Down scroll down 40px).
+    // Arrow keys carry NSEventModifierFlagFunction | NSEventModifierFlagNumericPad.
+    unsigned short keyCode = [event keyCode];
+    unichar c = 0;
+    if ((keyCode == 125 || keyCode == 126) && key_combo_plain(flags & ~NSEventModifierFlagFunction)) {
+        c = (keyCode == 125) ? 'j' : 'k';
+    } else if ([chars length] > 0 && key_combo_plain(flags)) {
+        c = [chars characterAtIndex:0];
         // '?' arrives as '/' once Shift is ignored (US layout: Shift+/).
         // The cheat-sheet binding is '?', so restore it from the
         // modifier-aware characters. Layouts whose '?' needs no Shift are
@@ -1978,6 +2009,11 @@ int platform_test_key_plain(unsigned long flags) {
             NSString* withMod = [event characters];
             if ([withMod length] > 0 && [withMod characterAtIndex:0] == '?') c = '?';
         }
+    }
+
+    // Modified combos never reach plain bindings (#32): Cmd combos returned
+    // above; Ctrl/Alt/Cmd+Shift fall through to here and must be dropped.
+    if (c != 0) {
         int hovered_block_id = -1;
         for (int i = 0; i < g_scrollable_block_count; i++) {
             ScrollableBlockRecord* b = &g_scrollable_blocks[i];
@@ -2285,7 +2321,10 @@ void platform_run_loop(void) {
     [NSApp run];
 }
 
+static BOOL g_smooth_redraw_requested = NO;
+
 void platform_request_redraw(void) {
+    g_smooth_redraw_requested = YES;
     if (g_window && [g_window contentView]) {
         [[g_window contentView] setNeedsDisplay:YES];
     }
@@ -2314,6 +2353,10 @@ static void smooth_timer_fire(CFRunLoopTimerRef timer, void* info) {
     g_smooth_last = now;
     if (dt_ms < 0.0) dt_ms = 0.0;
     if (dt_ms > 50.0) dt_ms = 50.0; // clamped: menu-drag stalls must not teleport
+    float prev_scroll = g_scroll_y;
+    float prev_over = g_overshoot;
+    BOOL need_draw = g_smooth_redraw_requested;
+    g_smooth_redraw_requested = NO;
     int more = 0;
     if (g_callbacks.on_tick) more = g_callbacks.on_tick((float)dt_ms);
     if (!more && g_smooth_timer) {
@@ -2321,11 +2364,15 @@ static void smooth_timer_fire(CFRunLoopTimerRef timer, void* info) {
         CFRelease(g_smooth_timer);
         g_smooth_timer = NULL;
     }
-    NSView* v = damage_target_view();
-    if (v) [v setNeedsDisplay:YES];
+    if (need_draw || g_smooth_redraw_requested ||
+        g_scroll_y != prev_scroll || g_overshoot != prev_over || g_overshoot != 0.0f) {
+        NSView* v = damage_target_view();
+        if (v) [v setNeedsDisplay:YES];
+    }
 }
 
 void platform_smooth_kick(void) {
+    g_smooth_redraw_requested = YES;
     if (g_smooth_timer || !g_callbacks.on_tick) return; // already easing
     g_smooth_last = CFAbsoluteTimeGetCurrent();
     CFRunLoopTimerContext ctx = {0, NULL, NULL, NULL, NULL};
@@ -2409,6 +2456,7 @@ int platform_get_pending_damage(float* x, float* y, float* w, float* h) {
 }
 
 void platform_sync_overshoot(float overshoot) {
+    if (overshoot != g_overshoot) g_smooth_redraw_requested = YES;
     g_overshoot = overshoot;
 }
 
@@ -2416,7 +2464,10 @@ void platform_sync_scroll(float scroll_y) {
     // A scroll without mouse motion leaves the hover URL stale (#101):
     // drop it; the draw-time box check re-highlights correctly this same
     // frame and mouseMoved re-establishes URL hover on the next move.
-    if (scroll_y != g_scroll_y) g_hover_link_hash = 0;
+    if (scroll_y != g_scroll_y) {
+        g_hover_link_hash = 0;
+        g_smooth_redraw_requested = YES;
+    }
     g_scroll_y = scroll_y;
 }
 
@@ -2811,11 +2862,34 @@ typedef struct {
     float       last_w;
     float       last_h;
     BOOL        has_rect;
+    uint32_t    gen;            // monotonic slot generation to guard async arrivals vs eviction
 } CachedImageRecord;
 
+typedef struct {
+    CGImageRef* frames;
+    double*     frame_delays;
+    int         frame_count;
+    int         primed_frames;
+    float       natural_w;
+    float       natural_h;
+    BOOL        failed;
+} DecodedImage;
+
 #define MAX_IMAGE_CACHE 64
+#define IMAGE_MAX_BYTES (8u * 1024u * 1024u)
 static CachedImageRecord g_image_cache[MAX_IMAGE_CACHE];
 static int  g_image_cache_count = 0;
+static int  g_image_cache_evict = 0;
+
+static void free_image_frames(CGImageRef* frames, int frame_count, double* frame_delays) {
+    if (frames) {
+        for (int i = 0; i < frame_count; i++) {
+            if (frames[i]) CGImageRelease(frames[i]);
+        }
+        free(frames);
+    }
+    if (frame_delays) free(frame_delays);
+}
 
 // Forward declarations (animated path only; static ship builds decode frame 0
 // and never schedule — see -Danimated-gif in build.zig to opt back in).
@@ -2918,34 +2992,41 @@ static NSString* resolve_image_path(NSString* pathStr) {
 }
 
 // Forward: vector fallback defined alongside load_image_sync below.
-static void rasterize_vector_into_record(NSString* resolvedPath, CachedImageRecord* rec);
+static void rasterize_vector_into_decoded(NSString* resolvedPath, DecodedImage* out);
 
 // Forward: decode primer lives at end-of-file (see note there) so its
 // __text bytes don't shift the hot mid-file layout.
 static int prime_frame_decode(CGImageRef img);
 
-// Decode all frames from a CGImageSource into the cache record
-static void load_image_source_into_record(CGImageSourceRef src, CachedImageRecord* rec) {
+// Decode all frames from a CGImageSource into a thread-local DecodedImage
+static void load_image_source_into_decoded(CGImageSourceRef src, DecodedImage* out) {
     size_t count = CGImageSourceGetCount(src);
-    if (count == 0) { rec->failed = YES; return; }
+    if (count == 0) { out->failed = YES; return; }
 
     // Get natural pixel size from first frame
     CGImageRef first = CGImageSourceCreateImageAtIndex(src, 0, NULL);
-    if (!first) { rec->failed = YES; return; }
-    rec->natural_w = (float)CGImageGetWidth(first);
-    rec->natural_h = (float)CGImageGetHeight(first);
+    if (!first) { out->failed = YES; return; }
+    out->natural_w = (float)CGImageGetWidth(first);
+    out->natural_h = (float)CGImageGetHeight(first);
 
 #ifdef READ_ANIMATED_GIF
-    rec->frames       = (CGImageRef*)malloc(sizeof(CGImageRef) * count);
-    rec->frame_delays = (double*)malloc(sizeof(double) * count);
-    rec->frame_count  = (int)count;
-    rec->primed_frames = 0;
-    rec->frames[0]    = first; // already retained by Create
-    rec->primed_frames += prime_frame_decode(first);
+    out->frames       = (CGImageRef*)malloc(sizeof(CGImageRef) * count);
+    out->frame_delays = (double*)malloc(sizeof(double) * count);
+    if (!out->frames || !out->frame_delays) {
+        free(out->frames); free(out->frame_delays);
+        out->frames = NULL; out->frame_delays = NULL;
+        CGImageRelease(first);
+        out->failed = YES;
+        return;
+    }
+    out->frame_count  = (int)count;
+    out->primed_frames = 0;
+    out->frames[0]    = first; // already retained by Create
+    out->primed_frames += prime_frame_decode(first);
 
     for (size_t i = 1; i < count; i++) {
-        rec->frames[i] = CGImageSourceCreateImageAtIndex(src, i, NULL);
-        rec->primed_frames += prime_frame_decode(rec->frames[i]);
+        out->frames[i] = CGImageSourceCreateImageAtIndex(src, i, NULL);
+        out->primed_frames += prime_frame_decode(out->frames[i]);
     }
 
     // Extract per-frame delays (GIF {GIFDelayTime} property)
@@ -2960,52 +3041,48 @@ static void load_image_source_into_record(CGImageSourceRef src, CachedImageRecor
                 d = gifProps[(id)kCGImagePropertyGIFDelayTime];
             if (d) delay = [d doubleValue];
         }
-        rec->frame_delays[i] = delay;
+        out->frame_delays[i] = delay;
     }
 #else
     // Static ship build: first frame only. Animated GIFs render as stills:
     // no extra frame decodes, no per-frame delay property parsing.
-    rec->frames = (CGImageRef*)malloc(sizeof(CGImageRef));
-    rec->frame_delays = NULL;
-    if (!rec->frames) { CGImageRelease(first); rec->failed = YES; return; }
-    rec->frame_count = 1;
-    rec->primed_frames = 0;
-    rec->frames[0] = first; // already retained by Create
-    rec->primed_frames += prime_frame_decode(first);
+    out->frames = (CGImageRef*)malloc(sizeof(CGImageRef));
+    out->frame_delays = NULL;
+    if (!out->frames) { CGImageRelease(first); out->failed = YES; return; }
+    out->frame_count = 1;
+    out->primed_frames = 0;
+    out->frames[0] = first; // already retained by Create
+    out->primed_frames += prime_frame_decode(first);
 #endif
 }
 
-// Synchronously populate a cache slot from a local file path. Remote URLs
-// never reach here: kick_image_load routes them to the async URL session,
-// so no synchronous network fetch exists anywhere on any path (#45).
-static void load_image_sync(CachedImageRecord* rec, NSString* pathStr) {
+// Synchronously decode a local file path into a thread-local DecodedImage.
+// Remote URLs never reach here: kick_image_load routes them to the async URL
+// session, so no synchronous network fetch exists anywhere on any path (#45).
+static void load_image_sync(DecodedImage* out, NSString* pathStr) {
     CGImageSourceRef src = nil;
     NSURL* fu = [NSURL fileURLWithPath:pathStr];
     if (fu) src = CGImageSourceCreateWithURL((__bridge CFURLRef)fu, NULL);
 
     if (src) {
-        load_image_source_into_record(src, rec);
+        load_image_source_into_decoded(src, out);
         CFRelease(src);
     }
     // Vector fallback (SVG/PDF): ImageIO cannot rasterize these
     // (CreateImageAtIndex returns NULL), but AppKit can. Rasterize once at
     // 2x (capped) and cache a single still frame; draw, sizing, and
     // single-frame stillness work unchanged.
-    if (rec->frame_count == 0) {
-        // The ImageIO attempt above marks failed=YES when it yields zero
-        // frames (always, for SVG/PDF). The vector fallback below is
-        // decisive: clear the stale flag so a successful rasterize sticks.
-        rec->failed = NO;
-        rasterize_vector_into_record(pathStr, rec);
-        if (rec->frame_count == 0) rec->failed = YES;
+    if (out->frame_count == 0) {
+        out->failed = NO;
+        rasterize_vector_into_decoded(pathStr, out);
+        if (out->frame_count == 0) out->failed = YES;
     }
-    rec->loading = NO;
 }
 
 // Rasterize a vector image (SVG/PDF) via AppKit into a single cached frame.
 // Natural size stays in points (layout fits it like any raster); the cached
 // frame is 2x for Retina-crisp downscale draws.
-static void rasterize_vector_into_record(NSString* resolvedPath, CachedImageRecord* rec) {
+static void rasterize_vector_into_decoded(NSString* resolvedPath, DecodedImage* out) {
     NSImage* ni = [[NSImage alloc] initWithContentsOfFile:resolvedPath];
     if (!ni || ![ni isValid]) return;
     NSSize pts = [ni size];
@@ -3020,21 +3097,20 @@ static void rasterize_vector_into_record(NSString* resolvedPath, CachedImageReco
     NSRect proposed = NSMakeRect(0, 0, rs.width, rs.height);
     CGImageRef cg = [ni CGImageForProposedRect:&proposed context:nil hints:nil];
     if (!cg || CGImageGetWidth(cg) < 1 || CGImageGetHeight(cg) < 1) return;
-    rec->frames = malloc(sizeof(CGImageRef));
-    rec->frame_delays = malloc(sizeof(double));
-    if (!rec->frames || !rec->frame_delays) {
-        free(rec->frames); free(rec->frame_delays);
-        rec->frames = NULL; rec->frame_delays = NULL;
+    out->frames = malloc(sizeof(CGImageRef));
+    out->frame_delays = malloc(sizeof(double));
+    if (!out->frames || !out->frame_delays) {
+        free(out->frames); free(out->frame_delays);
+        out->frames = NULL; out->frame_delays = NULL;
         return;
     }
-    rec->frames[0] = CGImageRetain(cg);
-    rec->frame_delays[0] = 0.0;
-    rec->frame_count = 1;
+    out->frames[0] = CGImageRetain(cg);
+    out->frame_delays[0] = 0.0;
+    out->frame_count = 1;
     // CGImageForProposedRect rasterizes eagerly: pixels are already warm.
-    rec->primed_frames = 1;
-    rec->cur_frame = 0;
-    rec->natural_w = (float)pts.width;
-    rec->natural_h = (float)pts.height;
+    out->primed_frames = 1;
+    out->natural_w = (float)pts.width;
+    out->natural_h = (float)pts.height;
 }
 
 // Startup economy: image decodes are dispatched only once g_images_armed
@@ -3108,29 +3184,50 @@ static void image_load_completed(CachedImageRecord* rec) {
 #endif
 }
 
+// Main-thread commit for off-main decodes: assigns fields on the main queue
+// only (eliminates background data race) and discards stale arrivals if the
+// slot was evicted while the decode was in flight.
+static void image_apply_decoded(CachedImageRecord* rec, uint32_t expected_gen, DecodedImage dec) {
+    if (rec->gen != expected_gen) {
+        free_image_frames(dec.frames, dec.frame_count, dec.frame_delays);
+        return;
+    }
+    free_image_frames(rec->frames, rec->frame_count, rec->frame_delays);
+    rec->frames = dec.frames;
+    rec->frame_delays = dec.frame_delays;
+    rec->frame_count = dec.frame_count;
+    rec->primed_frames = dec.primed_frames;
+    rec->cur_frame = 0;
+    rec->natural_w = dec.natural_w;
+    rec->natural_h = dec.natural_h;
+    rec->failed = dec.failed;
+    rec->loading = NO;
+    image_load_completed(rec);
+}
+
 static void kick_image_load(CachedImageRecord* rec, NSString* resolved) {
+    uint32_t expected_gen = rec->gen;
     // Remote images (#45): async system URL session — never blocks first
-    // paint, scroll, or layout. The completion decodes off-main and lands
-    // through the same image_load_completed arrival as local files, so a
-    // broken/blocked load degrades to the identical muted placeholder.
+    // paint, scroll, or layout. The completion decodes off-main into a local
+    // DecodedImage and commits on the main queue via image_apply_decoded.
     if (image_url_is_remote(resolved)) {
         NSURL* u = [NSURL URLWithString:resolved];
         if (!u) { rec->failed = YES; rec->loading = NO; image_load_completed(rec); return; }
         [[image_session() dataTaskWithURL:u completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
             (void)resp;
-            if (data && !err) {
+            DecodedImage dec = {0};
+            if (data && !err && [data length] <= IMAGE_MAX_BYTES) {
                 CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
                 if (src) {
-                    load_image_source_into_record(src, rec);
+                    load_image_source_into_decoded(src, &dec);
                     CFRelease(src);
                 }
             }
             // No vector fallback for remote bytes (AppKit needs a file for
-            // SVG/PDF): undecodable remotes fail into the placeholder.
-            if (rec->frame_count == 0) rec->failed = YES;
-            rec->loading = NO;
+            // SVG/PDF): undecodable or oversized remotes fail into the placeholder.
+            if (dec.frame_count == 0) dec.failed = YES;
             dispatch_async(dispatch_get_main_queue(), ^{
-                image_load_completed(rec);
+                image_apply_decoded(rec, expected_gen, dec);
             });
         }] resume];
         return;
@@ -3138,9 +3235,10 @@ static void kick_image_load(CachedImageRecord* rec, NSString* resolved) {
     // Capture for block
     NSString* resolvedCopy = [resolved copy];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        load_image_sync(rec, resolvedCopy);
+        DecodedImage dec = {0};
+        load_image_sync(&dec, resolvedCopy);
         dispatch_async(dispatch_get_main_queue(), ^{
-            image_load_completed(rec);
+            image_apply_decoded(rec, expected_gen, dec);
         });
     });
 }
@@ -3157,11 +3255,29 @@ static CachedImageRecord* get_or_load_image_record(const char* url, int url_len)
             return &g_image_cache[i];
         }
     }
-    if (g_image_cache_count >= MAX_IMAGE_CACHE) return NULL;
 
-    // Allocate slot
-    CachedImageRecord* rec = &g_image_cache[g_image_cache_count++];
+    // Allocate or evict the oldest slot (releasing CGImageRefs) so slot 65+
+    // never sticks permanently on a loading placeholder.
+    CachedImageRecord* rec = NULL;
+    if (g_image_cache_count < MAX_IMAGE_CACHE) {
+        rec = &g_image_cache[g_image_cache_count++];
+    } else {
+        int victim = g_image_cache_evict;
+        unsigned long oldest_seq = g_image_cache[victim].last_draw_seq;
+        for (int i = 0; i < MAX_IMAGE_CACHE; i++) {
+            int idx = (g_image_cache_evict + i) % MAX_IMAGE_CACHE;
+            if (g_image_cache[idx].last_draw_seq < oldest_seq) {
+                oldest_seq = g_image_cache[idx].last_draw_seq;
+                victim = idx;
+            }
+        }
+        g_image_cache_evict = (victim + 1) % MAX_IMAGE_CACHE;
+        rec = &g_image_cache[victim];
+        free_image_frames(rec->frames, rec->frame_count, rec->frame_delays);
+    }
+    uint32_t next_gen = rec->gen + 1;
     memset(rec, 0, sizeof(*rec));
+    rec->gen = next_gen;
     memcpy(rec->url, url, url_len);
     rec->url[url_len] = '\0';
     rec->loading = YES;
@@ -3634,6 +3750,12 @@ static void apply_window_appearance(BOOL dark) {
     }
 }
 
+static void apply_panel_appearance(NSPanel* panel) {
+    if (!panel || g_synced_theme_dark < 0) return;
+    [panel setAppearance:[NSAppearance appearanceNamed:
+        g_synced_theme_dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua]];
+}
+
 // App-theme sync (#104): Zig calls this whenever the app theme changes
 // (toggle, system appearance, first draw). Cached: repaints only on flip.
 void platform_sync_theme(int dark) {
@@ -3641,6 +3763,8 @@ void platform_sync_theme(int dark) {
     if (d == g_synced_theme_dark) return;
     g_synced_theme_dark = d;
     apply_window_appearance(d);
+    apply_panel_appearance(g_find_panel);
+    apply_panel_appearance(g_outline_panel);
 }
 
 #ifdef TEST_HOOKS
@@ -3662,17 +3786,23 @@ int platform_test_appearance(void) {
 }
 #endif
 
-// External link opener (#46): the Zig router bounces non-# non-.md links
-// back here so http(s), other schemes, and non-md locals keep their exact
-// historical NSWorkspace path. Ship code (called from onLink), at EOF per
-// the SIZE NOTE (see prime_frame_decode above).
+static BOOL url_scheme_allowed(NSURL* nsurl) {
+    if (!nsurl) return NO;
+    NSString* scheme = [[nsurl scheme] lowercaseString];
+    return [scheme isEqualToString:@"https"] ||
+           [scheme isEqualToString:@"http"] ||
+           [scheme isEqualToString:@"mailto"];
+}
+
+// External link opener (#46): restricted to explicit https/http/mailto
+// scheme allowlist. Ship code (called from onLink), at EOF per the SIZE NOTE.
 void platform_open_url_external(const char* url, int url_len) {
     if (!url || url_len <= 0) return;
     NSString* urlStr = [[NSString alloc] initWithBytes:url
         length:(NSUInteger)url_len encoding:NSUTF8StringEncoding];
     if (!urlStr) return;
     NSURL* nsurl = [NSURL URLWithString:urlStr];
-    if (nsurl) [[NSWorkspace sharedWorkspace] openURL:nsurl];
+    if (url_scheme_allowed(nsurl)) [[NSWorkspace sharedWorkspace] openURL:nsurl];
 }
 // Image completeness (#45): helpers kept at end-of-file per the SIZE NOTE
 // (see prime_frame_decode above).
@@ -3680,19 +3810,60 @@ static int image_url_is_remote(NSString* s) {
     return ([s hasPrefix:@"http://"] || [s hasPrefix:@"https://"]) ? 1 : 0;
 }
 
+// Lightweight task delegate for remote images: enforces max 3 redirects and
+// HTTPS-only on every redirect hop (blocking https->http downgrades).
+// Informal delegate (no protocol adoption) per SIZE NOTE.
+#define IMAGE_MAX_REDIRECTS 3
+@interface ReadImageSessionDelegate : NSObject @end
+@implementation ReadImageSessionDelegate
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    (void)session; (void)response;
+    NSString* scheme = [[[request URL] scheme] lowercaseString];
+    if (![scheme isEqualToString:@"https"]) {
+        completionHandler(nil);
+        return;
+    }
+    static struct { NSUInteger tid; int hops; } hops_tbl[32];
+    static int hops_next = 0;
+    NSUInteger tid = [task taskIdentifier];
+    int slot = -1;
+    for (int i = 0; i < 32; i++) {
+        if (hops_tbl[i].tid == tid) { slot = i; break; }
+    }
+    if (slot < 0) {
+        slot = hops_next;
+        hops_next = (hops_next + 1) % 32;
+        hops_tbl[slot].tid = tid;
+        hops_tbl[slot].hops = 0;
+    }
+    if (++hops_tbl[slot].hops > IMAGE_MAX_REDIRECTS) {
+        completionHandler(nil);
+        return;
+    }
+    completionHandler(request);
+}
+@end
+
 // Shared remote-fetch session: ephemeral (no disk persistence), NO shared
-// URLCache (the 64-slot image cache above is the bound — an unbounded
-// NSURLCache would violate it), bounded timeouts so blocked hosts fail
-// into the placeholder instead of dangling.
+// URLCache, NO cookies/credentials, 8s timeouts, max 3 HTTPS-only redirects.
 static NSURLSession* image_session(void) {
     static NSURLSession* s = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.URLCache = nil;
-        cfg.timeoutIntervalForRequest = 20.0;
-        cfg.timeoutIntervalForResource = 30.0;
-        s = [NSURLSession sessionWithConfiguration:cfg];
+        cfg.HTTPCookieStorage = nil;
+        cfg.HTTPShouldSetCookies = NO;
+        cfg.URLCredentialStorage = nil;
+        cfg.timeoutIntervalForRequest = 8.0;
+        cfg.timeoutIntervalForResource = 8.0;
+        s = [NSURLSession sessionWithConfiguration:cfg
+                                          delegate:[[ReadImageSessionDelegate alloc] init]
+                                     delegateQueue:nil];
     });
     return s;
 }
@@ -3781,6 +3952,7 @@ int platform_test_image_session(void) {
 typedef struct { int level; float y; char text[160]; } OutlineItem;
 static OutlineItem g_outline_items[OUTLINE_MAX];
 static int g_outline_count = 0;
+static BOOL g_outline_shown = NO;
 // Filtered view: indices into g_outline_items (no per-show allocations).
 static int g_outline_rows[OUTLINE_MAX];
 static int g_outline_row_count = 0;
@@ -3790,6 +3962,11 @@ static NSTableView* g_outline_table = nil;
 static id g_outline_delegate = nil; // ReadAppDelegate instance (id: no protocol adoption, per SIZE NOTE)
 
 void platform_outline_add(int level, float y, const char* text, int text_len) {
+    // Reset only when starting a fresh open batch after the previous show.
+    if (g_outline_shown) {
+        g_outline_count = 0;
+        g_outline_shown = NO;
+    }
     // Both callers send valid levels (Zig clamps 1-6, probe sends 1/3);
     // empties are skipped (nothing to display or filter).
     if (g_outline_count >= OUTLINE_MAX || !text || text_len <= 0) return;
@@ -3892,12 +4069,15 @@ static int outline_rebuild(NSString* filter) {
 }
 
 void platform_outline_show(void) {
+    // If no headings were added since the previous show, clear the stale list.
+    if (g_outline_shown) g_outline_count = 0;
     outline_ensure_built();
+    apply_panel_appearance(g_outline_panel);
     [g_outline_search setStringValue:@""];
     outline_rebuild(@"");
     [g_outline_panel makeKeyAndOrderFront:nil];
     [g_outline_panel makeFirstResponder:g_outline_search];
-    g_outline_count = 0; // accumulation consumed; the next open re-adds
+    g_outline_shown = YES; // keep g_outline_count intact for live search filtering
 }
 
 #ifdef TEST_HOOKS
@@ -4106,6 +4286,7 @@ static void read_find_show(void) {
         [hint setStringValue:@"Enter next, Shift+Enter previous, Esc close"];
         [cv addSubview:hint];
     }
+    apply_panel_appearance(g_find_panel);
     [g_find_panel makeKeyAndOrderFront:nil];
     [g_find_field selectText:nil];
 }

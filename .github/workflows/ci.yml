@@ -42,10 +42,10 @@ jobs:
         run: sh scripts/fuzz_parser.sh
       - name: Math test-double (scripted libzatex_test when a zatex checkout is present, issue #378)
         run: sh scripts/math_testdouble.sh
-      - name: Math parity harness (host-parity corpus when vendored, local otherwise, issue #381)
-        run: sh scripts/math_parity.sh ./zig-out/bin/read-test
       - name: Release build
         run: zig build -Doptimize=ReleaseFast
+      - name: Math parity harness (host-parity corpus when vendored, local otherwise, issue #381)
+        run: sh scripts/math_parity.sh ./zig-out/bin/read-test
       - name: Binary size budget (ship binary, see AGENTS.md §1)
         run: ./scripts/size_gate.sh zig-out/bin/read
       - name: App bundle (icon + plist, issue #102)
@@ -89,3 +89,15 @@ jobs:
         run: sh scripts/check_test_cases.sh
       - name: Release build
         run: zig build -Doptimize=ReleaseFast
+
+  # Portability check: core tests must also pass on Windows.
+  # (Cocoa frameworks link only on Darwin; see build.zig.)
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Core tests
+        run: zig build test -Doptimize=ReleaseFast --summary all

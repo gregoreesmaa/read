@@ -356,8 +356,8 @@ static int32_t zatex_advance(const void *ctx, uint16_t font, uint16_t glyph) {
     CGGlyph g = glyph;
     CGSize adv;
     if (CTFontGetAdvancesForGlyphs(zatex_font, kCTFontOrientationHorizontal, &g, &adv, 1) == 0) return 0;
-    int32_t units = (int32_t)(adv.width / (double)ZATEX_FONT_PX * 1000.0 + 0.5);
-    return units > 0 ? units : 500;
+    int32_t units = (int32_t)(adv.width / (double)ZATEX_FONT_PX * 1000.0);
+    return units >= 0 ? units : 500;
 }
 
 // v4 hooks over the same 100-unit font (×10 thousandths), mirroring
@@ -450,6 +450,7 @@ typedef struct {
     int len; // > 0 once inserted (cold slots are BSS-zero: no occupied flag)
     char head[8]; // first bytes (cheap collision guard, like ShapedEntry)
     short ax, ay, aw, ah; // atlas UV rect in device px
+    uint8_t has_rules; // nonzero if formula has direct-filled rules (cannot skip layout)
 } ZatexAtlasEntry;
 
 static ZatexAtlasEntry zatex_atlas[ZATEX_ATLAS_CAP]; // BSS: no binary cost
@@ -700,12 +701,13 @@ static int zatex_layout_once(const char *tex, int tex_len, int display, ZatexLay
     if (rc == 0) {
         uint32_t n = out->nruns < ZATEX_RUNS_CAP ? out->nruns : ZATEX_RUNS_CAP;
         if (zatex_negotiated_ex) {
+            int has_color_cap = (zatex_engine_caps & ZATEX_CAP_RUN_COLOR) != 0;
             int any = 0;
             for (uint32_t i = 0; i < n; i++) {
                 memcpy(&zatex_runs[i], &zatex_runs_x[i], sizeof(ZatexRun));
                 uint16_t xs = zatex_runs_x[i].x_scale;
                 zatex_xscale[i] = xs ? xs : 1000;
-                uint32_t c = zatex_runs_x[i].color;
+                uint32_t c = has_color_cap ? zatex_runs_x[i].color : 0;
                 zatex_colors[i] = c;
                 if (c) any = 1;
             }
@@ -807,13 +809,35 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
                         unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
     extern CGContextRef g_current_cg_context;
     if (!g_current_cg_context || !tex || tex_len <= 0 || font_px <= 0) return;
-    ZatexLayout lo;
-    if (zatex_layout_once(tex, tex_len, display, &lo) != ZATEX_OK) return;
     CGContextRef ctx = g_current_cg_context;
-    double s = (double)font_px / 1000.0;
     // Normalized once here and shared with the atlas blit below, so the
     // blit reuses these exact doubles instead of re-dividing in float.
     double fr = r / 255.0, fg = g / 255.0, fb = b / 255.0, fa = a / 255.0;
+    // Formula atlas (issue #355): probe before layout on 2x destinations so
+    // rule-free hits skip zatex_layout_once entirely (colored formulas are
+    // never cached, so any live slot is unpainted). Formulas with rules still
+    // lay out to draw direct-filled bars, then reuse the hit below.
+    int can_atlas = g_output_scale > 1.5f && tex_len <= ZATEX_ATLAS_TEX_CAP;
+    uint64_t key = 0;
+    ZatexAtlasEntry *e = NULL;
+    int hl = tex_len < 8 ? tex_len : 8;
+    int hit = 0;
+    if (can_atlas) {
+        key = zatex_atlas_key(tex, tex_len, font_px, display);
+        e = &zatex_atlas[key % ZATEX_ATLAS_CAP];
+        hit = e->slice && e->gen == g_atlas_flushes &&
+              e->key == key && e->len == tex_len &&
+              memcmp(e->head, tex, (size_t)hl) == 0;
+        if (hit && !e->has_rules) {
+            zatex_blit_cached(ctx, e, x, y_top, fr, fg, fb, fa);
+            zatex_atlas_hits++;
+            return;
+        }
+    }
+    ZatexLayout lo;
+    if (zatex_layout_once(tex, tex_len, display, &lo) != ZATEX_OK) return;
+    double s = (double)font_px / 1000.0;
+    double q = (double)g_output_scale;
     // Rules ride the ambient paint (issue #365 diet: painted formulas draw
     // direct per run below; rules staying ambient matches the pre-color
     // path bit-for-bit on old dylibs and costs nothing new).
@@ -832,11 +856,11 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
         // row, not inflate to two; the 1px floor keeps hairlines from
         // vanishing at small sizes. Position stays within half a pixel
         // of layout, so bar-to-ink junctions still meet.
-        double y0 = floor(rr.origin.y + 0.5);
-        double y1 = floor(rr.origin.y + rr.size.height + 0.5);
+        double y0 = floor(rr.origin.y * q + 0.5);
+        double y1 = floor((rr.origin.y + rr.size.height) * q + 0.5);
         if (y1 <= y0) y1 = y0 + 1.0;
-        rr.origin.y = y0;
-        rr.size.height = y1 - y0;
+        rr.origin.y = y0 / q;
+        rr.size.height = (y1 - y0) / q;
         CGContextFillRect(ctx, rr);
     }
     // Runs: one flipped frame per run, mirroring platform_draw_text
@@ -853,13 +877,8 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
     // scale policy as platform_draw_text, so 1x screenshots never
     // downsample 2x art. Painted formulas (issue #365) skip the cache
     // and draw direct: one white raster cannot tint two paints.
-    if (g_output_scale > 1.5f && tex_len <= ZATEX_ATLAS_TEX_CAP && !zatex_has_color) {
-        uint64_t key = zatex_atlas_key(tex, tex_len, font_px, display);
-        ZatexAtlasEntry *e = &zatex_atlas[key % ZATEX_ATLAS_CAP];
-        int hl = tex_len < 8 ? tex_len : 8;
-        if (e->slice && e->gen == g_atlas_flushes &&
-            e->key == key && e->len == tex_len &&
-            memcmp(e->head, tex, (size_t)hl) == 0) {
+    if (can_atlas && !zatex_has_color) {
+        if (hit) {
             zatex_blit_cached(ctx, e, x, y_top, fr, fg, fb, fa);
             zatex_atlas_hits++;
             return;
@@ -873,6 +892,7 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
         }
         e->key = key;
         e->len = tex_len;
+        e->has_rules = lo.nrules != 0;
         memcpy(e->head, tex, (size_t)hl);
         if (zatex_rasterize(e, &lo, s, font_px)) {
             zatex_blit_cached(ctx, e, x, y_top, fr, fg, fb, fa);
@@ -912,7 +932,6 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
         // only the origin quantizes (at most half a device px per run).
         // g_output_scale is always positive (clamped >= 1 at every setter),
         // so the snap below never divides by zero.
-        double q = (double)g_output_scale;
         double ox = floor((x + rn->x * s) * q + 0.5) / q;
         double oy = floor((y_top + rn->baseline_y * s) * q + 0.5) / q;
         CGContextTranslateCTM(ctx, (CGFloat)ox, (CGFloat)oy);

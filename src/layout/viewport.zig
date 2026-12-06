@@ -1908,7 +1908,8 @@ fn mathBlockGeom(ux: *UnitCx, i: usize, base_x: f32, bw: f32) ?MathBlockGeom {
 /// reach this path: they stay in the text flow via flowMathSpan.
 fn flowMathDisplay(tex: []const u8, pen: *FlowPen, ctx: FlowCtx) bool {
     const box = mathBox(tex, true, ctx.font_size, ctx.math_size_fn) orelse return false;
-    if (pen.x > ctx.start_x or (ctx.rtl and pen.x < ctx.start_x + ctx.max_w)) {
+    const mid_row = if (ctx.rtl) pen.x < ctx.start_x + ctx.max_w else pen.x > ctx.start_x;
+    if (mid_row) {
         advanceRow(pen, ctx.line_h);
         pen.x = if (ctx.rtl) ctx.start_x + ctx.max_w else ctx.start_x;
     }
@@ -2761,6 +2762,7 @@ const UnitCx = struct {
     qord_active: bool = false,
     qord_depth: usize = 0,
     qord_next: u32 = 0,
+
     /// Plugin render jobs (issue #323, PR-1 Task 4, borrow side only).
     /// Null (all existing callers) disables the fence decision and today's
     /// rendering is bit-identical. Task 5 owns the entry table and fills
@@ -2805,6 +2807,7 @@ fn textRight(ux: *UnitCx) f32 {
 /// (empty buffer), keeping their math identical to rendering.
 fn emitCmd(ux: *UnitCx, cmd: DrawCommand) void {
     if (ux.cmd_count.* < ux.commands_out.len) {
+
         ux.commands_out[ux.cmd_count.*] = cmd;
         ux.cmd_count.* += 1;
     }
@@ -4067,7 +4070,8 @@ fn layoutQuoteLine(ux: *UnitCx, i: usize, base_x: f32, start_y: f32) UnitOut {
         },
         .ordered => {
             const num = quotedNumber(ux, i, body.number, sq.depth);
-            const marker = orderedMarkerText(ux, num, body.delim, sq.body[0..@min(body.prefix_len, sq.body.len)]);
+            const marker_vis = y + ux.config.line_height >= 0 and y <= ux.vp_bottom;
+            const marker = if (marker_vis) orderedMarkerText(ux, num, body.delim, sq.body[0..@min(body.prefix_len, sq.body.len)]) else sq.body[0..@min(body.prefix_len, sq.body.len)];
             const op = @min(body.prefix_len, sq.body.len);
             const item_text = sq.body[op + skipSpaces(sq.body[op..]) ..];
             quote_rtl = bidi.baseDirection(item_text) == .rtl;
@@ -4200,7 +4204,8 @@ fn layoutListUnit(ux: *UnitCx, i: usize, start_y: f32) UnitOut {
         const own = parseListNumber(text_slice[0..d]);
         const delim: u8 = if (d < text_slice.len and text_slice[d] == ')') ')' else '.';
         const num = orderedNumber(ux, i, own, info.indent);
-        const marker = orderedMarkerText(ux, num, delim, text_slice[0..@min(prefix_len, text_slice.len)]);
+        const marker_vis = y + ux.config.line_height >= 0 and y <= ux.vp_bottom;
+        const marker = if (marker_vis) orderedMarkerText(ux, num, delim, text_slice[0..@min(prefix_len, text_slice.len)]) else text_slice[0..@min(prefix_len, text_slice.len)];
         const rtl = leadParaDirection(ux, item_text, i + 1);
         if (y + ux.config.line_height >= 0 and y <= ux.vp_bottom) {
             emitCmd(ux, .{
@@ -4548,6 +4553,19 @@ fn isTableSepRow(r_bytes: []const u8) bool {
     return true;
 }
 
+/// Exact table height shared by `renderViewportCore`, `computeDocumentHeightEx`,
+/// and `refineLineHeight`: separator rows advance 8px while data/header rows
+/// advance `row_h`.
+fn tableHeight(bytes: []const u8, lines: []const simd.Line, start: usize, end: usize, row_h: f32) f32 {
+    var h: f32 = 0.0;
+    var r = start;
+    while (r < end) : (r += 1) {
+        const r_bytes = bytes[lines[r].offset..][0..lines[r].len];
+        h += if (isTableSepRow(r_bytes)) 8.0 else row_h;
+    }
+    return h;
+}
+
 /// Shared virtualized render core: emits draw commands for `lines[start_line..]`,
 /// positioned with `start_line` at viewport-relative `origin_y`, assigning
 /// Scroll affordance shadows for horizontally scrollable code blocks and
@@ -4786,6 +4804,29 @@ pub fn renderViewportCore(
 
         const line_info = lines[i];
 
+        // Scroll-invariant scratch stores: a unit that emits no text_run
+        // borrows no marker/entity slot text, so its slot use rolls back
+        // exactly. Prefix units above the viewport then consume nothing in
+        // either walk, and visible units consume identically with and
+        // without checkpoints. (Marker pushes are additionally gated at
+        // their sites; this covers every store uniformly.)
+        const rb_m: usize = if (unit_cx.config.ordered_markers) |st| st.count else 0;
+        const rb_e: usize = if (unit_cx.config.entities) |st| st.count else 0;
+        const rb_c: usize = cmd_count;
+        defer {
+            var rb_text: bool = false;
+            var rb_k: usize = rb_c;
+            while (rb_k < cmd_count) : (rb_k += 1) {
+                if (commands_out[rb_k].kind == .text_run) {
+                    rb_text = true;
+                    break;
+                }
+            }
+            if (!rb_text) {
+                if (unit_cx.config.ordered_markers) |st| st.count = rb_m;
+                if (unit_cx.config.entities) |st| st.count = rb_e;
+            }
+        }
         // Early exit if past bottom of viewport
         if (cur_y > vp_bottom) break;
 
@@ -5059,7 +5100,7 @@ pub fn renderViewportCore(
                 var draw_i = i + 1;
                 while (draw_i < scan_i and draw_i < lines.len) : (draw_i += 1) {
                     // Reserve room for scroll shadows + end clip below.
-                    if (cmd_count >= commands_out.len - 16) break;
+                    if (cmd_count + 16 >= commands_out.len) break;
                     const c_line = lines[draw_i];
                     const c_raw = bytes[c_line.offset..][0..c_line.len];
                     // In-item fence: the item content indent is structure,
@@ -5081,13 +5122,16 @@ pub fn renderViewportCore(
                             emitMonoSlice(commands_out, &cmd_count, c_bytes[math_err_col..][0..1], math_err_col, row_x, code_y, row_h, mono_advance, mono_size, theme.accent);
                             emitMonoSlice(commands_out, &cmd_count, c_bytes[math_err_col + 1 ..], math_err_col + 1, row_x, code_y, row_h, mono_advance, mono_size, theme.text);
                         } else if (runs.len == 0) {
-                            // Empty line / fallback: same plain run as before.
+                            // Empty line / fallback: use true line width when wider
+                            // than content_width so horizontally scrolled runs are
+                            // never falsely culled by damage rects.
+                            const plain_w = @max(content_width, @as(f32, @floatFromInt(c_bytes.len)) * mono_advance);
                             commands_out[cmd_count] = .{
                                 .kind = .text_run,
                                 .rect = .{
                                     .x = fence_base - cur_scroll_x,
                                     .y = code_y,
-                                    .w = content_width,
+                                    .w = plain_w,
                                     .h = config.line_height * 0.88,
                                 },
                                 .color = theme.text,
@@ -5102,7 +5146,7 @@ pub fn renderViewportCore(
                         const skip_runs = draw_i == math_err_row and math_err_col < c_bytes.len;
                         for (runs) |run| {
                             if (skip_runs) break;
-                            if (cmd_count >= commands_out.len - 16) break;
+                            if (cmd_count + 16 >= commands_out.len) break;
                             const run_text = c_bytes[run.start..run.end];
                             const run_x = fence_base - cur_scroll_x +
                                 @as(f32, @floatFromInt(run.start)) * mono_advance;
@@ -5168,7 +5212,7 @@ pub fn renderViewportCore(
             }
 
             const row_h = config.line_height * 1.3;
-            const table_h = @as(f32, @floatFromInt(table_rows_count)) * row_h;
+            const table_h = tableHeight(bytes, lines, i, scan_i, row_h);
             const block_id = next_block_id;
             next_block_id += 1;
 
@@ -5262,19 +5306,21 @@ pub fn renderViewportCore(
 
                 var r_idx = i;
                 while (r_idx < scan_i) : (r_idx += 1) {
-                    if (cmd_count >= commands_out.len - 16) break;
+                    if (cmd_count + 16 >= commands_out.len) break;
                     const r_bytes = bytes[lines[r_idx].offset..][0..lines[r_idx].len];
 
                     // Check if separator row (delimiter or dash data row).
                     const is_sep = isTableSepRow(r_bytes);
 
                     if (is_sep) {
-                        commands_out[cmd_count] = .{
-                            .kind = .line,
-                            .rect = .{ .x = content_x - cur_scroll_x, .y = row_y + 2.0, .w = @max(content_width, total_measured_w), .h = 1.0 },
-                            .color = theme.table_border,
-                        };
-                        cmd_count += 1;
+                        if (cmd_count < commands_out.len) {
+                            commands_out[cmd_count] = .{
+                                .kind = .line,
+                                .rect = .{ .x = content_x - cur_scroll_x, .y = row_y + 2.0, .w = @max(content_width, total_measured_w), .h = 1.0 },
+                                .color = theme.table_border,
+                            };
+                            cmd_count += 1;
+                        }
                         row_y += 8.0;
                         is_header = false;
                         continue;
@@ -5341,12 +5387,14 @@ pub fn renderViewportCore(
                     }
 
                     // Row divider line
-                    commands_out[cmd_count] = .{
-                        .kind = .line,
-                        .rect = .{ .x = content_x - cur_scroll_x, .y = row_y + row_h - 2.0, .w = @max(content_width, total_measured_w), .h = 1.0 },
-                        .color = theme.table_border,
-                    };
-                    cmd_count += 1;
+                    if (cmd_count < commands_out.len) {
+                        commands_out[cmd_count] = .{
+                            .kind = .line,
+                            .rect = .{ .x = content_x - cur_scroll_x, .y = row_y + row_h - 2.0, .w = @max(content_width, total_measured_w), .h = 1.0 },
+                            .color = theme.table_border,
+                        };
+                        cmd_count += 1;
+                    }
 
                     row_y += row_h;
                 }
@@ -5658,12 +5706,17 @@ pub fn layoutViewport(
             var y_skip: f32 = 0.0;
             var id_skip: usize = 0;
             var k = s0;
+            // The re-walk measures only (its units sit above the viewport),
+            // so its entity slot use is discarded: the render walk below
+            // must start from the same store state as the exact walk.
+            const rw_e: usize = if (config.entities) |st| st.count else 0;
             while (k < cp.line_idx and k < lines.len) {
                 const u = refineLineHeight(bytes, lines, k, config, cw, cx);
                 y_skip += u.height;
                 id_skip += countScrollableBlocks(lines, k, @min(k + @max(u.consumed, 1), lines.len));
                 k += @max(u.consumed, 1);
             }
+            if (config.entities) |st| st.count = rw_e;
             i = s0;
             cur_y = cp.y - y_skip - config.scroll_y;
             next_block_id = cp.next_block_id -| @min(id_skip, cp.next_block_id);
@@ -5804,13 +5857,10 @@ pub fn computeDocumentHeightEx(
 
         // 2. Tables
         if (line_info.block_type == .table_row) {
-            var table_rows_count: usize = 0;
             var scan_i = i;
-            while (scan_i < lines.len and lines[scan_i].block_type == .table_row) : (scan_i += 1) {
-                table_rows_count += 1;
-            }
+            while (scan_i < lines.len and lines[scan_i].block_type == .table_row) : (scan_i += 1) {}
             const row_h = config.line_height * 1.3;
-            const table_h = @as(f32, @floatFromInt(table_rows_count)) * row_h;
+            const table_h = tableHeight(bytes, lines, i, scan_i, row_h);
             cur_y += table_h + 16.0;
             next_block_id += 1;
             i = scan_i - 1;
@@ -7046,6 +7096,423 @@ test "scroll: preallocated ring reused across frames, output is pure (issue #13)
     }
 }
 
+test "scroll: checkpoint deep seeks match exact layout across all block types" {
+    // A deep scroll must render exactly what the exact top-down walk renders:
+    // the checkpoint fast path only skips already-measured prefix lines, so
+    // every scrolled frame has to be command-identical with and without it.
+    // Any height/refine mismatch blanks or shifts the viewport once scrolling
+    // passes the 800px seek threshold (the live "nothing renders after I
+    // scroll" shape). Sweep every block type past that threshold.
+    const allocator = std.testing.allocator;
+
+    const chunk =
+        \\# Chapter Heading One
+        \\Paragraph line one of text with some **bold** and *italic* words.
+        \\Paragraph line two carrying a [link](https://example.com) and `code`.
+        \\Entity check: fish &amp; chips &lt;tag&gt; in flowing text here.
+        \\## Sub Heading Two
+        \\### Sub Sub Heading Three
+        \\- Bullet list item alpha with enough words to wrap a little bit
+        \\- Bullet list item beta
+        \\1. Ordered item one
+        \\2. Ordered item two
+        \\- [ ] Task open item
+        \\- [x] Task done item
+        \\> A quoted line to vary the command stream.
+        \\>> A nested quoted line deeper still.
+        \\```zig
+        \\const x: u32 = 1;
+        \\// fenced code stays mono
+        \\```
+        \\    indented code line one
+        \\    indented code line two
+        \\| cell a | cell b |
+        \\| --- | --- |
+        \\| cell c | cell d |
+        \\![alt text](image.png)
+        \\---
+        \\Setext Title Line
+        \\===
+        \\[ref]: https://example.com
+        \\```math
+        \\E = mc^2
+        \\Entity row alpha &amp; beta &lt;gamma&gt; here.
+        \\Entity row delta &quot;quoted&quot; &apos;apos&apos; there.
+        \\```
+        \\```mermaid
+        \\graph TD
+        \\    A-->B
+        \\```
+        \\```
+        \\```
+        \\نص عربي مختلط with English words here
+        \\1.  Deeply nested one
+        \\    1.  nested two
+        \\        1.  nested three
+        \\            1.  nested four
+        \\> quote
+        \\> > nested quote
+        \\> > > deep quote
+        \\| w1 | w2 | w3 | w4 | w5 | w6 | w7 | w8 |
+        \\| --- | --- | --- | --- | --- | --- | --- | --- |
+        \\| c1 | c2 | c3 | c4 | c5 | c6 | c7 | c8 |
+        \\
+    ;
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(allocator);
+    var rep: usize = 0;
+    while (rep < 24) : (rep += 1) {
+        try buffer.appendSlice(allocator, chunk);
+    }
+    const mem = buffer.items;
+
+    var lines_buf: [2048]simd.Line = undefined;
+    var in_fence: simd.FenceState = .{};
+    const line_count = simd.scanLines(mem, &lines_buf, &in_fence);
+    try std.testing.expect(line_count > 400);
+    const lines = lines_buf[0..line_count];
+
+    var checkpoints: [128]Checkpoint = undefined;
+    var cp_count: usize = 0;
+    var markers = OrderedMarkerStore{};
+    var entities = EntityStore{};
+    var join_buf: [JOIN_BUF_LEN]u8 = undefined;
+    const base_cfg = ViewportConfig{
+        .window_width = 1000.0,
+        .window_height = 750.0,
+        .scroll_y = 0.0,
+        .ordered_markers = &markers,
+        .entities = &entities,
+        .join_buf = &join_buf,
+    };
+    const doc_h = computeDocumentHeightEx(mem, lines, base_cfg, &checkpoints, &cp_count);
+    try std.testing.expect(cp_count > 0);
+    try std.testing.expect(doc_h > 3000.0);
+
+    var cmds_plain: [2048]DrawCommand = undefined;
+    var cmds_seek: [2048]DrawCommand = undefined;
+    var off: f32 = 0.0;
+    while (off <= doc_h) : (off += 53.0) {
+        markers.reset();
+        entities.reset();
+        const n_plain = layoutViewport(mem, lines, .{
+            .window_width = 1000.0,
+            .window_height = 750.0,
+            .scroll_y = off,
+            .ordered_markers = &markers,
+            .entities = &entities,
+            .join_buf = &join_buf,
+        }, &cmds_plain);
+        markers.reset();
+        entities.reset();
+        const n_seek = layoutViewport(mem, lines, .{
+            .window_width = 1000.0,
+            .window_height = 750.0,
+            .scroll_y = off,
+            .ordered_markers = &markers,
+            .entities = &entities,
+            .join_buf = &join_buf,
+            .checkpoints = checkpoints[0..cp_count],
+        }, &cmds_seek);
+        if (n_plain != n_seek) {
+            std.debug.print("\nscroll mismatch at off={d}: plain={d} seek={d}\n", .{ off, n_plain, n_seek });
+        }
+        try std.testing.expectEqual(n_plain, n_seek);
+        // Content must actually paint while a screen of document remains:
+        // background-only frames here mean a blank viewport after scrolling.
+        if (off + 750.0 <= doc_h) {
+            if (n_plain <= 1) {
+                std.debug.print("\nblank viewport at off={d} (doc_h={d})\n", .{ off, doc_h });
+            }
+            try std.testing.expect(n_plain > 1);
+        }
+        for (cmds_plain[0..n_plain], 0..) |cmd_a, idx| {
+            const cmd_b = cmds_seek[idx];
+            if (cmd_a.kind != cmd_b.kind) {
+                std.debug.print("\nkind mismatch at off={d} idx={d}: {s} vs {s}\n", .{ off, idx, @tagName(cmd_a.kind), @tagName(cmd_b.kind) });
+            }
+            try std.testing.expectEqual(cmd_a.kind, cmd_b.kind);
+            {
+                const d = @abs(cmd_a.rect.x - cmd_b.rect.x);
+                if (d > 0.01) std.debug.print("\nrect.x mismatch at off={d} idx={d}/{d} kind={s} text='{s}': {d} vs {d}\n", .{ off, idx, n_plain, @tagName(cmd_a.kind), cmd_a.text, cmd_a.rect.x, cmd_b.rect.x });
+                try std.testing.expect(d <= 0.01);
+            }
+            {
+                const d = @abs(cmd_a.rect.y - cmd_b.rect.y);
+                if (d > 0.01) std.debug.print("\nrect.y mismatch at off={d} idx={d}/{d} kind={s} text='{s}': {d} vs {d}\n", .{ off, idx, n_plain, @tagName(cmd_a.kind), cmd_a.text, cmd_a.rect.y, cmd_b.rect.y });
+                try std.testing.expect(d <= 0.01);
+            }
+            {
+                const d = @abs(cmd_a.rect.w - cmd_b.rect.w);
+                if (d > 0.01) std.debug.print("\nrect.w mismatch at off={d} idx={d}/{d} kind={s} text='{s}': {d} vs {d}\n", .{ off, idx, n_plain, @tagName(cmd_a.kind), cmd_a.text, cmd_a.rect.w, cmd_b.rect.w });
+                try std.testing.expect(d <= 0.01);
+            }
+            {
+                const d = @abs(cmd_a.rect.h - cmd_b.rect.h);
+                if (d > 0.01) std.debug.print("\nrect.h mismatch at off={d} idx={d}/{d} kind={s} text='{s}': {d} vs {d}\n", .{ off, idx, n_plain, @tagName(cmd_a.kind), cmd_a.text, cmd_a.rect.h, cmd_b.rect.h });
+                try std.testing.expect(d <= 0.01);
+            }
+            try std.testing.expectEqualStrings(cmd_a.text, cmd_b.text);
+            try std.testing.expectEqual(cmd_a.scrollable_id, cmd_b.scrollable_id);
+            // ABSOLUTE scroll truth (not just seek-vs-plain consistency):
+            // every scrolled text run must sit at the same document height
+            // as in the exact scroll-zero full-document layout. A layout
+            // that misplaces content once scrolled shows the user the wrong
+            // (or no) pixels after scrolling, even when both paths agree.
+            // (Checked below against the full-document frame.)
+            {
+                const d = @abs(cmd_a.max_scroll_x - cmd_b.max_scroll_x);
+                if (d > 0.01) std.debug.print("\nmax_scroll_x mismatch at off={d} idx={d}/{d} kind={s} text='{s}': {d} vs {d}\n", .{ off, idx, n_plain, @tagName(cmd_a.kind), cmd_a.text, cmd_a.max_scroll_x, cmd_b.max_scroll_x });
+                try std.testing.expect(d <= 0.01);
+            }
+        }
+    }
+}
+
+test "scroll: scrolled frames land on exact document positions (absolute)" {
+    // Absolute scroll truth: a scrolled frame must show the same bytes at
+    // the same document heights as the exact scroll-zero full-document
+    // layout. Seek-vs-plain agreement alone cannot catch a placement bug
+    // shared by both walks; this pins placement against document truth,
+    // the user-visible "the right content is painted after scrolling".
+    const allocator = std.testing.allocator;
+
+    const chunk =
+        \\# Chapter Heading One
+        \\Paragraph line one of text with some **bold** and *italic* words.
+        \\Paragraph line two carrying a [link](https://example.com) and `code`.
+        \\Entity check: fish &amp; chips &lt;tag&gt; in flowing text here.
+        \\## Sub Heading Two
+        \\- Bullet list item alpha with enough words to wrap a little bit
+        \\- Bullet list item beta
+        \\1. Ordered item one
+        \\2. Ordered item two
+        \\- [ ] Task open item
+        \\- [x] Task done item
+        \\> A quoted line to vary the command stream.
+        \\```zig
+        \\const x: u32 = 1;
+        \\```
+        \\    indented code line one
+        \\    indented code line two
+        \\| cell a | cell b |
+        \\| --- | --- |
+        \\| cell c | cell d |
+        \\![alt text](image.png)
+        \\---
+        \\
+    ;
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(allocator);
+    var rep: usize = 0;
+    while (rep < 12) : (rep += 1) {
+        try buffer.appendSlice(allocator, chunk);
+    }
+    const mem = buffer.items;
+
+    var lines_buf: [1024]simd.Line = undefined;
+    var in_fence: simd.FenceState = .{};
+    const line_count = simd.scanLines(mem, &lines_buf, &in_fence);
+    try std.testing.expect(line_count > 200);
+    const lines = lines_buf[0..line_count];
+
+    var checkpoints: [64]Checkpoint = undefined;
+    var cp_count: usize = 0;
+    var markers = OrderedMarkerStore{};
+    var entities = EntityStore{};
+    var join_buf: [JOIN_BUF_LEN]u8 = undefined;
+    const base_cfg = ViewportConfig{
+        .window_width = 1000.0,
+        .window_height = 750.0,
+        .scroll_y = 0.0,
+        .ordered_markers = &markers,
+        .entities = &entities,
+        .join_buf = &join_buf,
+    };
+    const doc_h = computeDocumentHeightEx(mem, lines, base_cfg, &checkpoints, &cp_count);
+    try std.testing.expect(doc_h > 3000.0);
+
+    // Exact scroll-zero frame of the whole document (tall window, no cull).
+    var full_cmds: [8192]DrawCommand = undefined;
+    markers.reset();
+    entities.reset();
+    const full_n = layoutViewport(mem, lines, .{
+        .window_width = 1000.0,
+        .window_height = doc_h + 200.0,
+        .scroll_y = 0.0,
+        .ordered_markers = &markers,
+        .entities = &entities,
+        .join_buf = &join_buf,
+    }, &full_cmds);
+    try std.testing.expect(full_n > 10);
+    try std.testing.expect(full_n < full_cmds.len - 16);
+
+    // Snapshot document truth with owned text: later scrolled layouts
+    // reuse (and overwrite) the entity/marker stores the full frame
+    // borrowed from, so comparisons must own their strings.
+    const Snap = struct {
+        kind: DrawCommandKind,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        text: []const u8,
+    };
+    var snaps: [8192]Snap = undefined;
+    var snap_n: usize = 0;
+    for (full_cmds[0..full_n]) |c| {
+        if (c.kind != .text_run) continue;
+        const owned = if (c.text.len > 0) try allocator.dupe(u8, c.text) else @as([]const u8, "");
+        snaps[snap_n] = .{ .kind = c.kind, .x = c.rect.x, .y = c.rect.y, .w = c.rect.w, .h = c.rect.h, .text = owned };
+        snap_n += 1;
+    }
+    defer {
+        for (snaps[0..snap_n]) |s| {
+            if (s.text.len > 0) allocator.free(s.text);
+        }
+    }
+    try std.testing.expect(snap_n > 10);
+
+    // Twelve frames from top to bottom (checkpoint seeks engage past 800).
+    var cmds: [2048]DrawCommand = undefined;
+    var oi: usize = 0;
+    while (oi < 12) : (oi += 1) {
+        const off = doc_h * @as(f32, @floatFromInt(oi)) / 11.0;
+        markers.reset();
+        entities.reset();
+        const n = layoutViewport(mem, lines, .{
+            .window_width = 1000.0,
+            .window_height = 750.0,
+            .scroll_y = off,
+            .ordered_markers = &markers,
+            .entities = &entities,
+            .join_buf = &join_buf,
+            .checkpoints = checkpoints[0..cp_count],
+        }, &cmds);
+        if (off + 750.0 <= doc_h) {
+            try std.testing.expect(n > 1);
+        }
+        for (cmds[0..n]) |c| {
+            if (c.kind != .text_run) continue;
+            const want_y = c.rect.y + off;
+            var found = false;
+            for (snaps[0..snap_n]) |s| {
+                if (!std.mem.eql(u8, s.text, c.text)) continue;
+                if (@abs(s.y - want_y) > 0.5) continue;
+                if (@abs(s.x - c.rect.x) > 0.01) continue;
+                if (@abs(s.w - c.rect.w) > 0.01) continue;
+                if (@abs(s.h - c.rect.h) > 0.01) continue;
+                found = true;
+                break;
+            }
+            if (!found) {
+                std.debug.print("\nmisplaced run at off={d}: text='{s}' view_y={d} want_doc_y={d}\n", .{ off, c.text, c.rect.y, want_y });
+            }
+            try std.testing.expect(found);
+        }
+    }
+}
+
+test "scroll: entity-dense deep seeks match exact layout" {
+    // 400 ordered items with one entity each: many units, many
+    // checkpoints, real seeks. Prefix decodes (400+) overflow the 32-slot
+    // entity store, while the seek window (~25 units) fits. Without the
+    // per-unit rollback the exact walk starves (visible raw "&amp;")
+    // while the seek walk decodes (visible "&") and the frames diverge.
+    // Ordered markers ride along, so marker gating is covered at scale.
+    const allocator = std.testing.allocator;
+    const chunk =
+        \\1. Fish &amp; chips here now.
+        \\
+    ;
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(allocator);
+    var rep: usize = 0;
+    while (rep < 400) : (rep += 1) {
+        try buffer.appendSlice(allocator, chunk);
+    }
+    const mem = buffer.items;
+    var lines_buf: [512]simd.Line = undefined;
+    var in_fence: simd.FenceState = .{};
+    const line_count = simd.scanLines(mem, &lines_buf, &in_fence);
+    std.debug.print("\nprobe setup: lines={d}\n", .{line_count});
+    try std.testing.expect(line_count > 300);
+    const lines = lines_buf[0..line_count];
+    var checkpoints: [24]Checkpoint = undefined;
+    var cp_count: usize = 0;
+    var markers = OrderedMarkerStore{};
+    var entities = EntityStore{};
+    var join_buf: [JOIN_BUF_LEN]u8 = undefined;
+    const base_cfg = ViewportConfig{
+        .window_width = 1000.0,
+        .window_height = 750.0,
+        .scroll_y = 0.0,
+        .ordered_markers = &markers,
+        .entities = &entities,
+        .join_buf = &join_buf,
+    };
+    const doc_h = computeDocumentHeightEx(mem, lines, base_cfg, &checkpoints, &cp_count);
+    std.debug.print("\nprobe lines={d} doc_h={d} cps={d}\n", .{ line_count, doc_h, cp_count });
+    try std.testing.expect(doc_h > 5000.0);
+    try std.testing.expect(cp_count > 2);
+    var cmds_plain: [2048]DrawCommand = undefined;
+    var cmds_seek: [2048]DrawCommand = undefined;
+    const off: f32 = doc_h * 0.75;
+    markers.reset();
+    entities.reset();
+    const n_plain = layoutViewport(mem, lines, .{
+        .window_width = 1000.0,
+        .window_height = 750.0,
+        .scroll_y = off,
+        .ordered_markers = &markers,
+        .entities = &entities,
+        .join_buf = &join_buf,
+    }, &cmds_plain);
+    markers.reset();
+    entities.reset();
+    const n_seek = layoutViewport(mem, lines, .{
+        .window_width = 1000.0,
+        .window_height = 750.0,
+        .scroll_y = off,
+        .ordered_markers = &markers,
+        .entities = &entities,
+        .join_buf = &join_buf,
+        .checkpoints = checkpoints[0..cp_count],
+    }, &cmds_seek);
+    if (n_plain != n_seek) {
+        std.debug.print("\nprobe count mismatch at off={d}: plain={d} seek={d}\n", .{ off, n_plain, n_seek });
+    }
+    try std.testing.expectEqual(n_plain, n_seek);
+    for (cmds_plain[0..n_plain], 0..) |cmd_a, idx| {
+        const cmd_b = cmds_seek[idx];
+        if (cmd_a.kind != cmd_b.kind) {
+            std.debug.print("\nprobe kind mismatch at off={d} idx={d}: {s} vs {s}\n", .{ off, idx, @tagName(cmd_a.kind), @tagName(cmd_b.kind) });
+        }
+        try std.testing.expectEqual(cmd_a.kind, cmd_b.kind);
+        if (!std.mem.eql(u8, cmd_a.text, cmd_b.text)) {
+            std.debug.print("\nprobe text mismatch at off={d} idx={d} kind={s} rect=({d},{d},{d},{d}): [{s}] vs [{s}]\n", .{ off, idx, @tagName(cmd_a.kind), cmd_a.rect.x, cmd_a.rect.y, cmd_a.rect.w, cmd_a.rect.h, cmd_a.text, cmd_b.text });
+        }
+        try std.testing.expectEqualStrings(cmd_a.text, cmd_b.text);
+    }
+    // Absolute: the visible window (~25 units) fits the 32-slot store,
+    // so its entities must render decoded. Without the per-unit
+    // rollback, prefix units (400+) exhaust the slots and the visible
+    // rows show raw "&amp;" in the exact walk while the seek walk (fewer
+    // prefix units) decodes them: same-document scroll divergence.
+    for ([2][]DrawCommand{ cmds_plain[0..n_plain], cmds_seek[0..n_seek] }) |cmds| {
+        var seen_amp: bool = false;
+        for (cmds) |cmd| {
+            if (cmd.kind == .text_run and cmd.text.len == 1 and cmd.text[0] == '&') {
+                seen_amp = true;
+                break;
+            }
+        }
+        if (!seen_amp) {
+            std.debug.print("\nprobe: no decoded & run at off={d} (e={d})\n", .{ off, entities.count });
+        }
+        try std.testing.expect(seen_amp);
+    }
+}
 test "checkpoints: sparse grid density, kilobyte RAM, deterministic deep seek (issue #12)" {
     // Pins the #12 contract on a 50k-line document: sparse checkpoints give
     // O(1)-ish random access (bounded stride from any deep target back to a
@@ -7405,7 +7872,7 @@ pub fn refineLineHeight(
         .table_row => {
             var j = idx;
             while (j < lines.len and lines[j].block_type == .table_row) : (j += 1) {}
-            const h = @as(f32, @floatFromInt(j - idx)) * (lh * 1.3) + 16.0;
+            const h = tableHeight(bytes, lines, idx, j, lh * 1.3) + 16.0;
             return .{ .height = h, .consumed = j - idx };
         },
         .image => {
@@ -7847,7 +8314,7 @@ pub const VirtualCache = struct {
             var est_y = self.win_top_y;
             while (back > 0 and est_y > lo_target and (old_start - back) < (MAX_WINDOW_LINES - self.win_len)) {
                 back -= 1;
-                est_y += estimateBlockHeight(lines[back], config, cw);
+                est_y = @max(0.0, est_y - estimateBlockHeight(lines[back], config, cw));
             }
             const s0 = snapWindowStart(bytes, lines, back);
             const m = old_start - s0;
@@ -8072,15 +8539,14 @@ pub const LayoutJob = struct {
         const n = @min(lines.len, heights.len);
         const cw = contentWidthOf(config);
         const cx = contentXOf(config);
-        var ts0: std.posix.timespec = undefined;
-        _ = std.posix.system.clock_gettime(.MONOTONIC, &ts0);
+        const start_ns = monotonicNowNs();
 
         if (self.phase == .estimate) {
             while (self.next_line < n) {
                 heights[self.next_line] = estimateBlockHeight(lines[self.next_line], config, cw);
                 self.next_line += 1;
                 self.ops += 1;
-                if (self.ops % BUDGET_POLL_LINES == 0 and budgetExceeded(ts0, budget_ns)) return .yielded;
+                if (self.ops % BUDGET_POLL_LINES == 0 and budgetExceeded(start_ns, budget_ns)) return .yielded;
             }
             var t: f32 = 50.0;
             for (heights[0..n]) |h| t += h;
@@ -8098,7 +8564,7 @@ pub const LayoutJob = struct {
                 }
                 self.refine_line = @min(self.refine_line + u.consumed, n);
                 self.ops += 1;
-                if (self.ops % BUDGET_POLL_LINES == 0 and budgetExceeded(ts0, budget_ns)) return .yielded;
+                if (self.ops % BUDGET_POLL_LINES == 0 and budgetExceeded(start_ns, budget_ns)) return .yielded;
             }
             self.total_h = self.refined_y + 50.0;
             self.phase = .done;
@@ -8114,12 +8580,24 @@ pub const LayoutJob = struct {
     }
 };
 
-fn budgetExceeded(ts0: std.posix.timespec, budget_ns: u64) bool {
-    var ts: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.MONOTONIC, &ts);
-    const elapsed: i128 = (@as(i128, ts.sec) - @as(i128, ts0.sec)) * 1_000_000_000 +
-        (@as(i128, ts.nsec) - @as(i128, ts0.nsec));
-    return elapsed >= @as(i128, budget_ns);
+fn monotonicNowNs() i128 {
+    if (comptime @import("builtin").os.tag == .windows) {
+        const w = std.os.windows;
+        var freq: w.LARGE_INTEGER = 0;
+        var cnt: w.LARGE_INTEGER = 0;
+        _ = w.ntdll.RtlQueryPerformanceFrequency(&freq);
+        _ = w.ntdll.RtlQueryPerformanceCounter(&cnt);
+        if (freq <= 0) return 0;
+        return @divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq));
+    } else {
+        var ts: std.posix.timespec = undefined;
+        _ = std.posix.system.clock_gettime(.MONOTONIC, &ts);
+        return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+    }
+}
+
+fn budgetExceeded(start_ns: i128, budget_ns: u64) bool {
+    return monotonicNowNs() - start_ns >= @as(i128, budget_ns);
 }
 
 /// JIT viewport layout: seeks with the Goldilocks `cache` (estimates outside,
@@ -9002,13 +9480,9 @@ test "virtualized: warm JIT viewport layout under 12us" {
     var attempts: usize = 0;
     while (attempts < simd.timing_gate_max_attempts) {
         if (attempts > 0) simd.timingGateBackoff();
-        var ts_start: std.posix.timespec = undefined;
-        _ = std.posix.system.clock_gettime(.MONOTONIC, &ts_start);
+        const start_ns = monotonicNowNs();
         last_cmd_count = layoutViewportJIT(mem, lines, deep_cfg, &cache, &commands);
-        var ts_end: std.posix.timespec = undefined;
-        _ = std.posix.system.clock_gettime(.MONOTONIC, &ts_end);
-        const start_ns = @as(i128, ts_start.sec) * 1_000_000_000 + ts_start.nsec;
-        const end_ns = @as(i128, ts_end.sec) * 1_000_000_000 + ts_end.nsec;
+        const end_ns = monotonicNowNs();
         const elapsed_us = @divTrunc(end_ns - start_ns, 1_000);
         attempts += 1;
         if (elapsed_us < min_elapsed_us) min_elapsed_us = elapsed_us;
@@ -9228,13 +9702,11 @@ test "scroll illusion: O(1) fraction jump resolves inside deep-scroll budget" {
     var iter: usize = 0;
     var sink: usize = 0;
     while (iter < 200) : (iter += 1) {
-        var ts: std.posix.timespec = undefined;
-        _ = std.posix.system.clock_gettime(.MONOTONIC, &ts);
+        const start_ns = monotonicNowNs();
         const s = jumpLineForFraction(lines, map_buf[0..map_n], 0.75);
-        var te: std.posix.timespec = undefined;
-        _ = std.posix.system.clock_gettime(.MONOTONIC, &te);
+        const end_ns = monotonicNowNs();
         sink ^= s;
-        const us = @divTrunc((@as(i128, te.sec) * 1_000_000_000 + te.nsec) - (@as(i128, ts.sec) * 1_000_000_000 + ts.nsec), 1000);
+        const us = @divTrunc(end_ns - start_ns, 1000);
         if (us < min_us) min_us = us;
     }
     std.testing.expect(sink < lines.len * 2) catch {};
@@ -9832,4 +10304,165 @@ test "math: tex/latex/katex fences stay highlighted code, never math" {
     // Even with a live engine: highlighted code card, zero math commands.
     try std.testing.expect(count > 0);
     for (cmds[0..count]) |c| try std.testing.expect(c.kind != .math);
+}
+
+test "regression: horizontal scroll shifts x and preserves wide plain code text width" {
+    const doc =
+        \\```
+        \\abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789
+        \\```
+    ;
+    var lines_buf: [16]simd.Line = undefined;
+    var fence: simd.FenceState = .{};
+    const lc = simd.scanLines(doc, &lines_buf, &fence);
+    var cmds0: [64]DrawCommand = undefined;
+    var cfg = ViewportConfig{
+        .window_width = 800.0,
+        .window_height = 600.0,
+        .scroll_y = 0.0,
+    };
+    const n0 = layoutViewport(doc, lines_buf[0..lc], cfg, &cmds0);
+    var max_sx: f32 = 0.0;
+    var x0: f32 = 0.0;
+    var w0: f32 = 0.0;
+    var found0 = false;
+    for (cmds0[0..n0]) |c| {
+        if (c.kind == .register_scrollable_block) max_sx = c.max_scroll_x;
+        if (c.kind == .text_run) {
+            x0 = c.rect.x;
+            w0 = c.rect.w;
+            found0 = true;
+        }
+    }
+    try std.testing.expect(found0);
+    try std.testing.expect(max_sx > 400.0);
+    try std.testing.expect(w0 > 600.0);
+
+    cfg.block_scroll_x[0] = max_sx;
+    var cmds1: [64]DrawCommand = undefined;
+    const n1 = layoutViewport(doc, lines_buf[0..lc], cfg, &cmds1);
+    var found1 = false;
+    for (cmds1[0..n1]) |c| {
+        if (c.kind == .text_run) {
+            try std.testing.expectApproxEqAbs(x0 - max_sx, c.rect.x, 0.01);
+            // Right edge of the scrolled run must still reach into the visible content area.
+            try std.testing.expect(c.rect.x + c.rect.w > contentXOf(cfg) + contentWidthOf(cfg) - 32.0);
+            found1 = true;
+        }
+    }
+    try std.testing.expect(found1);
+}
+
+test "regression: VirtualCache.prependBack upward scroll preserves all blocks without disappearing text" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        try buf.appendSlice(allocator, "Paragraph line for upward scroll verification.\n\n");
+    }
+    const doc = buf.items;
+    var lines_buf: [1024]simd.Line = undefined;
+    var fence: simd.FenceState = .{};
+    const lc = simd.scanLines(doc, &lines_buf, &fence);
+    const lines = lines_buf[0..lc];
+
+    var cache = VirtualCache{};
+    var cfg = ViewportConfig{
+        .window_width = 800.0,
+        .window_height = 600.0,
+        .scroll_y = 0.0,
+    };
+    const doc_h = computeDocumentHeightEx(doc, lines, cfg, null, null);
+    try std.testing.expect(doc_h > 8000.0);
+
+    // Scroll down incrementally to deep offset, then scroll back up step by step.
+    var y: f32 = 0.0;
+    while (y < 6000.0) : (y += 300.0) {
+        cfg.scroll_y = y;
+        cache.update(doc, lines, cfg);
+    }
+    var cmds_jit: [256]DrawCommand = undefined;
+    var cmds_ref: [256]DrawCommand = undefined;
+    while (y >= 300.0) : (y -= 250.0) {
+        cfg.scroll_y = y;
+        const n_jit = layoutViewportJIT(doc, lines, cfg, &cache, &cmds_jit);
+        const n_ref = layoutViewport(doc, lines, cfg, &cmds_ref);
+        try std.testing.expect(cache.covers(cfg.scroll_y, cfg.window_height, lines.len));
+        try std.testing.expectEqual(n_ref, n_jit);
+        var text_runs: usize = 0;
+        for (cmds_jit[0..n_jit], cmds_ref[0..n_ref]) |a, b| {
+            try std.testing.expectEqual(b.kind, a.kind);
+            if (a.kind == .text_run) {
+                text_runs += 1;
+                try std.testing.expectEqualStrings(b.text, a.text);
+                try std.testing.expectApproxEqAbs(b.rect.y, a.rect.y, 0.5);
+            }
+        }
+        try std.testing.expect(text_runs > 0);
+    }
+}
+
+test "regression: wide table near commands_out capacity does not panic OOB" {
+    const doc =
+        \\| c1 | c2 | c3 | c4 | c5 | c6 | c7 | c8 | c9 | c10 | c11 | c12 | c13 | c14 | c15 | c16 | c17 | c18 | c19 | c20 |
+        \\|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+        \\| a1 | a2 | a3 | a4 | a5 | a6 | a7 | a8 | a9 | a10 | a11 | a12 | a13 | a14 | a15 | a16 | a17 | a18 | a19 | a20 |
+        \\| b1 | b2 | b3 | b4 | b5 | b6 | b7 | b8 | b9 | b10 | b11 | b12 | b13 | b14 | b15 | b16 | b17 | b18 | b19 | b20 |
+    ;
+    var lines_buf: [16]simd.Line = undefined;
+    var fence: simd.FenceState = .{};
+    const lc = simd.scanLines(doc, &lines_buf, &fence);
+    const cfg = ViewportConfig{
+        .window_width = 800.0,
+        .window_height = 600.0,
+        .scroll_y = 0.0,
+    };
+    // Test tight capacities around the 16-command reserve boundary and below.
+    const caps = [_]usize{ 1, 4, 15, 16, 17, 20, 24, 32, 48 };
+    for (caps) |cap| {
+        var backing: [64]DrawCommand = undefined;
+        const n = layoutViewport(doc, lines_buf[0..lc], cfg, backing[0..cap]);
+        try std.testing.expect(n <= cap);
+    }
+}
+
+test "regression: flowMathDisplay in RTL at line start does not insert blank row" {
+    if (comptime core_options.plugin_stub) return;
+    const Stub = struct {
+        fn size(tex: [*]const u8, len: c_int, display: c_int, px: f32, w: *f32, ab: *f32, bl: *f32) callconv(.c) c_int {
+            _ = tex;
+            _ = len;
+            _ = display;
+            _ = px;
+            w.* = 80;
+            ab.* = 14;
+            bl.* = 6;
+            return 0;
+        }
+    };
+    var cmds: [8]DrawCommand = undefined;
+    var n: usize = 0;
+    var pen = FlowPen{ .x = 600, .y = 100 };
+    const ctx = FlowCtx{
+        .font_size = 16.0,
+        .line_h = 28.0,
+        .default_color = Theme.dark.text,
+        .accent_color = Theme.dark.accent,
+        .code_bg = Theme.dark.code_bg,
+        .code_border = Theme.dark.code_border,
+        .muted = Theme.dark.muted,
+        .mark_color = Theme.dark.mark_bg,
+        .start_x = 0,
+        .max_w = 600,
+        .vp_bottom = 2000,
+        .rtl = true,
+        .commands_out = &cmds,
+        .cmd_count = &n,
+        .math_size_fn = Stub.size,
+    };
+    try std.testing.expect(flowMathDisplay("x^2", &pen, ctx));
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), cmds[0].rect.y, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 120.0), pen.y, 0.01);
 }

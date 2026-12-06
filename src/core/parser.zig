@@ -817,8 +817,8 @@ pub fn matchRuns(runs: []DelimRun, n: usize, pairs: []EmPair) usize {
                 const either_both = (runs[ci].can_open and runs[ci].can_close) or
                     (runs[oi].can_open and runs[oi].can_close);
                 if (either_both) {
-                    const s = @as(u32, runs[oi].open_rem) + runs[ci].close_rem;
-                    if (s % 3 == 0 and !((runs[oi].open_rem % 3 == 0) and (runs[ci].close_rem % 3 == 0))) {
+                    const s = @as(u32, runs[oi].len) + runs[ci].len;
+                    if (s % 3 == 0 and !((runs[oi].len % 3 == 0) and (runs[ci].len % 3 == 0))) {
                         continue; // odd-rule violation: try an earlier opener
                     }
                 }
@@ -1395,6 +1395,34 @@ fn activeStyle(runs: []const DelimRun, pairs: []const EmPair, pos: usize) SpanSt
     }
     return st;
 }
+/// True when an unescaped closing `~~` exists at or after `start` (outside
+/// code spans) with non-empty interior content.
+fn hasClosingStrike(line: []const u8, start: usize) bool {
+    var q = start;
+    while (q < line.len) {
+        const ch = line[q];
+        if (ch == '\\' and q + 1 < line.len and isAsciiPunct(line[q + 1])) {
+            q += 2;
+            continue;
+        }
+        if (ch == '`') {
+            var run: usize = 0;
+            while (q + run < line.len and line[q + run] == '`') : (run += 1) {}
+            if (codeSpanClose(line, q + run, run)) |cs| {
+                q = cs.close_end;
+                continue;
+            }
+            q += run;
+            continue;
+        }
+        if (ch == '~' and q + 1 < line.len and line[q + 1] == '~') {
+            return q > start;
+        }
+        q += 1;
+    }
+    return false;
+}
+
 pub fn parseInlines(
     line: []const u8,
     spans_out: []InlineSpan,
@@ -1420,16 +1448,11 @@ pub fn parseInlinesWithDefs(
     var cur_style = SpanStyle{};
 
     // CommonMark emphasis events for this line (fixed buffers, no heap).
-    // Link intervals first: pairs never cross formed brackets, and
-    // autolink interiors hold no runs. The presence gate keeps prose
-    // lines (no brackets/angles) on the single-scan fast path.
-    var seg_buf: [MAX_LINK_SEGS]LinkSeg = undefined;
-    const n_segs = if (std.mem.indexOfAny(u8, line, "[!<") != null)
-        linkIntervals(line, defs, seg_buf[0..])
-    else
-        0;
-    // Formed links/images/autolinks from the shared scan, ordered by
-    // opener; the main loop consumes them positionally.
+    // Formed links/images/autolinks from a single scan, ordered by opener:
+    // used both to populate the crossing mask (pairs never cross formed
+    // brackets, and autolink interiors hold no runs) and for positional
+    // consumption in the main loop. The presence gate keeps prose lines
+    // (no brackets/angles) on the single-scan fast path.
     var match_buf: [MAX_LINK_SEGS]LinkMatch = undefined;
     const n_matches = if (std.mem.indexOfAny(u8, line, "[!<") != null)
         collectLinkMatches(line, defs, match_buf[0..])
@@ -1448,8 +1471,14 @@ pub fn parseInlinesWithDefs(
             n_isl = collectMathIslands(line, isl_buf[0..]);
     }
     var mask_buf: [MAX_LINK_SEGS + MAX_MATH_ISLANDS]LinkSeg = undefined;
-    @memcpy(mask_buf[0..n_segs], seg_buf[0..n_segs]);
-    var n_mask = n_segs;
+    var n_mask: usize = 0;
+    for (match_buf[0..n_matches]) |mt| {
+        mask_buf[n_mask] = if (mt.autolink)
+            .{ .start = mt.open, .end = mt.end, .angle = true }
+        else
+            .{ .start = mt.open, .end = mt.text_end + 1, .angle = false };
+        n_mask += 1;
+    }
     for (isl_buf[0..n_isl]) |isl| {
         mask_buf[n_mask] = .{ .start = isl.open_start, .end = isl.close_end, .angle = false };
         n_mask += 1;
@@ -1608,20 +1637,24 @@ pub fn parseInlinesWithDefs(
             continue;
         }
 
-        // Strikethrough ~~
+        // Strikethrough ~~ (requires a matching closing ~~ on the line)
         if (c == '~' and i + 1 < line.len and line[i + 1] == '~') {
-            if (i > span_start) {
-                spans_out[span_count] = .{
-                    .text = line[span_start..i],
-                    .style = segStyle(run_buf[0..n_runs], pairs, span_start, cur_style),
-                };
-                span_count += 1;
-                if (span_count >= spans_out.len) break;
-            }
+            if (cur_style.strikethrough or hasClosingStrike(line, i + 2)) {
+                if (i > span_start) {
+                    spans_out[span_count] = .{
+                        .text = line[span_start..i],
+                        .style = segStyle(run_buf[0..n_runs], pairs, span_start, cur_style),
+                    };
+                    span_count += 1;
+                    if (span_count >= spans_out.len) break;
+                }
 
-            cur_style.strikethrough = !cur_style.strikethrough;
+                cur_style.strikethrough = !cur_style.strikethrough;
+                i += 2;
+                span_start = i;
+                continue;
+            }
             i += 2;
-            span_start = i;
             continue;
         }
 
@@ -1984,11 +2017,15 @@ pub fn parseInlinesStream(
 
         // Strikethrough ~~
         if (c == '~' and i + 1 < line.len and line[i + 1] == '~') {
-            em.flushText(span_start, i);
-            strike_on = !strike_on;
-            em.emitEvent(if (strike_on) .start_strike else .end_strike);
+            if (strike_on or hasClosingStrike(line, i + 2)) {
+                em.flushText(span_start, i);
+                strike_on = !strike_on;
+                em.emitEvent(if (strike_on) .start_strike else .end_strike);
+                i += 2;
+                span_start = i;
+                continue;
+            }
             i += 2;
-            span_start = i;
             continue;
         }
 
@@ -2251,6 +2288,9 @@ const named_entities = [_]struct { name: []const u8, value: []const u8 }{
     .{ .name = "ngE", .value = "≧̸" },
     .{ .name = "ouml", .value = "ö" },
     .{ .name = "auml", .value = "ä" },
+    .{ .name = "mdash", .value = "—" },
+    .{ .name = "ndash", .value = "–" },
+    .{ .name = "hellip", .value = "…" },
 };
 
 /// Decodes one HTML entity starting right after the `&` (`rest[0]` is the
@@ -2662,4 +2702,51 @@ test "math: display islands, escapes, code wins, crossing pairs die" {
         }
     }
     try std.testing.expect(saw_math);
+}
+
+test "emphasis odd-rule uses original delimiter run len (CommonMark §6.2 rules 9-10)" {
+    // Opener `*` (len 1, open-only), middle `**` (len 2, open+close),
+    // closer `****` (len 4, close-only): middle cannot close opener (1+2=3),
+    // and middle+closer sum is 2+4=6 (0 mod 3, neither a multiple of 3), so
+    // middle MUST NOT match closer even after closer consumes 1 against opener
+    // (leaving close_rem=3 where open_rem+close_rem=5 would falsely pass).
+    var runs: [8]DelimRun = undefined;
+    const nr = collectRuns("*a**b****", &runs);
+    try std.testing.expectEqual(@as(usize, 3), nr);
+    var pairs: [8]EmPair = undefined;
+    const np = matchRuns(runs[0..nr], nr, &pairs);
+    try std.testing.expectEqual(@as(usize, 1), np);
+    try std.testing.expectEqual(@as(usize, 0), pairs[0].open);
+    try std.testing.expectEqual(@as(usize, 2), pairs[0].close);
+}
+
+test "strikethrough requires matched closer and typographic entities decode" {
+    var spans: [16]InlineSpan = undefined;
+    // Unmatched ~~ stays literal text (no strikethrough to EOL).
+    const n1 = parseInlines("keep ~~unclosed text", &spans);
+    try std.testing.expectEqual(@as(usize, 1), n1);
+    try std.testing.expectEqualStrings("keep ~~unclosed text", spans[0].text);
+    try std.testing.expect(!spans[0].style.strikethrough);
+    // Matched pair strikes only its interior; trailing unmatched ~~ stays literal.
+    const n2 = parseInlines("~~gone~~ and ~~keep", &spans);
+    var saw_gone = false;
+    var saw_keep = false;
+    for (spans[0..n2]) |sp| {
+        if (std.mem.eql(u8, sp.text, "gone")) saw_gone = sp.style.strikethrough;
+        if (std.mem.indexOf(u8, sp.text, "~~keep") != null) saw_keep = !sp.style.strikethrough;
+    }
+    try std.testing.expect(saw_gone);
+    try std.testing.expect(saw_keep);
+    // Escaped closer or code-span ~~ does not open strikethrough.
+    const n3 = parseInlines("~~a `~~` b", &spans);
+    for (spans[0..n3]) |sp| try std.testing.expect(!sp.style.strikethrough);
+
+    // Typographic named entities: mdash, ndash, hellip.
+    var buf: [16]u8 = undefined;
+    const l1 = decodeEntityAfterAmp("mdash;", &buf);
+    try std.testing.expectEqualStrings("—", buf[0..l1]);
+    const l2 = decodeEntityAfterAmp("ndash;", &buf);
+    try std.testing.expectEqualStrings("–", buf[0..l2]);
+    const l3 = decodeEntityAfterAmp("hellip;", &buf);
+    try std.testing.expectEqualStrings("…", buf[0..l3]);
 }

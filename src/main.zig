@@ -1148,6 +1148,7 @@ fn measureConfig() layout.ViewportConfig {
         .window_width = g_app.window_width,
         .window_height = g_app.window_height,
         .scroll_y = 0.0,
+        .base_font_size = g_text_scale.effectiveBase(),
         .image_size_fn = gatedImageSize,
         .math_size_fn = liveMathSizeFn(),
         .math_error_fn = liveMathErrorFn(),
@@ -1168,6 +1169,10 @@ fn activateMappedFile(mapped: mmap.MappedFile, reset_scroll: bool) void {
     if (g_app.mapped_file) |*m| m.close();
     g_app.mapped_file = mapped;
     g_app.bytes = mapped.bytes;
+    // Fresh document / reload: reset privacy indicator latch so
+    // updateDocumentMetrics() re-latches it only if the new bytes
+    // actually contain remote images.
+    g_remote_seen = false;
     var in_fence: simd.FenceState = .{};
     g_app.line_count = simd.scanLines(g_app.bytes, &g_lines_buffer, &in_fence);
     g_app.lines = g_lines_buffer[0..g_app.line_count];
@@ -1180,27 +1185,47 @@ fn activateMappedFile(mapped: mmap.MappedFile, reset_scroll: bool) void {
     // the first redraw of the new document highlights nothing stale.
     bridge.platform_clear_selection();
     // A new document ends any find session (issue #42): matches belong
-    // to the old bytes. (External reloads keep the query; see #44.)
-    clearFind();
+    // to the old bytes. External reloads keep the query and re-run it
+    // against the reloaded bytes below (#44).
+    if (reset_scroll) {
+        clearFind();
+    } else {
+        g_find_count = 0;
+    }
     updateDocumentMetrics();
     // Plugin renders (issue #323): per-doc table, cache-hit stat-marking,
     // probe and FIFO launch. No-op in read-test/headless binaries.
     pluginKickForDocument();
-    if (reset_scroll) snapScroll(0.0) else snapScroll(g_app.scroll_y);
+    if (reset_scroll) {
+        snapScroll(0.0);
+    } else {
+        snapScroll(g_app.scroll_y);
+        if (g_find_query_len > 0) {
+            var qbuf: [FIND_QUERY_MAX]u8 = undefined;
+            const qlen = g_find_query_len;
+            @memcpy(qbuf[0..qlen], g_find_query[0..qlen]);
+            applyFindQuery(qbuf[0..qlen]);
+        }
+    }
     bridge.platform_request_redraw();
 }
 
 /// Open a sibling `.md` document in the same window (#46): swap the mmap,
 /// rescan, reset viewport state, optionally land on `#frag`. Any failure
 /// (missing file, overlong path) is a silent no-op — never an error dialog.
-/// Reports success so callers can re-anchor path-dependent state (#44).
+/// Reports success so callers can react if needed.
 fn openDocumentInPlace(link_path: []const u8, frag: []const u8) bool {
     var abs_buf: [2048]u8 = undefined;
     const abs = resolveDocPath(link_path, &abs_buf) orelse return false;
     const mapped = mmap.MappedFile.open(abs) catch return false;
     // Swap only after the new mapping opens: a missing file keeps the
-    // current document untouched.
+    // current document untouched. Capture `abs` before mutating `g_doc_dir`
+    // so live-reload (`g_doc_path`) and platform relative-image resolution
+    // stay anchored to the exact opened file (#44, #45, #46).
     setDocDir(abs);
+    bridge.platform_set_document_dir(abs.ptr, @intCast(abs.len));
+    setDocPath(abs);
+    watchCurrentDocument();
     activateMappedFile(mapped, true);
     if (frag.len > 0) {
         // `doc.md#sec`: land on the section (missing anchor stays on top).
@@ -1259,11 +1284,7 @@ var g_show_help: bool = false;
 fn onOpenFile(path_ptr: [*]const u8, path_len: c_int) callconv(.c) void {
     if (path_len <= 0) return;
     const path = path_ptr[0..@as(usize, @intCast(path_len))];
-    if (openDocumentInPlace(path, "")) {
-        // The panel/drop hands absolute paths: anchor reloads (#44) here.
-        setDocPath(path);
-        watchCurrentDocument();
-    }
+    _ = openDocumentInPlace(path, "");
 }
 
 /// Find in document (issue #42): case-insensitive matches over the mmap'd
@@ -1444,14 +1465,7 @@ fn onLink(url_ptr: [*]const u8, url_len: c_int) callconv(.c) void {
             // Relative `.md` links open in the same window, replacing the
             // document (history/back navigation is out of scope).
             const tgt = splitLinkTarget(url);
-            if (openDocumentInPlace(tgt.path, tgt.frag)) {
-                // Follow the new file for external-change reloads (#44).
-                var abs_buf: [2048]u8 = undefined;
-                if (resolveDocPath(tgt.path, &abs_buf)) |abs| {
-                    setDocPath(abs);
-                    watchCurrentDocument();
-                }
-            }
+            _ = openDocumentInPlace(tgt.path, tgt.frag);
         },
         .external => {
             // http(s), other schemes, non-md locals: unchanged behavior —
@@ -1550,7 +1564,7 @@ fn onKey(key_code: c_int, hovered_block_id: c_int) callconv(.c) void {
 // text model (selection and clipboard).
 fn drawHelpOverlay() void {
     const theme = if (g_app.is_dark_theme) layout.Theme.dark else layout.Theme.light;
-    var cmds: [32]layout.DrawCommand = undefined;
+    var cmds: [48]layout.DrawCommand = undefined;
     const n = help_overlay.emitOverlay(&cmds, g_app.window_width, g_app.window_height, theme);
     for (cmds[0..n]) |cmd| {
         switch (cmd.kind) {
@@ -2036,11 +2050,12 @@ fn onDraw(w: c_int, h: c_int) callconv(.c) void {
 // only: no std.fmt linkage may leak into ship builds (__TEXT budget).
 const READ_VERSION = "0.1.0";
 const CLI_USAGE =
-    \\Usage: read [--help] [--version] [file]
-    \\  file       Markdown document to open (default: built-in welcome doc)
-    \\  -          Read Markdown from stdin (max 32 MiB)
-    \\  --help     Print this help and exit
-    \\  --version  Print version and exit
+    \\Usage: read [-h|--help] [-V|--version] [--] [file]
+    \\  file           Markdown document to open (default: built-in welcome doc)
+    \\  -              Read Markdown from stdin (max 32 MiB)
+    \\  --             End of options (treat following argument as file path)
+    \\  -h, --help     Print this help and exit
+    \\  -V, --version  Print version and exit
     \\
     \\With no file and piped stdin (`curl … | read`), stdin is read instead.
     \\
@@ -2052,11 +2067,11 @@ const CLI_VERSION_LINE = "read " ++ READ_VERSION ++ "\n";
 const STDIN_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 fn cliIsHelp(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "--help");
+    return std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h");
 }
 
 fn cliIsVersion(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "--version");
+    return std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V");
 }
 
 fn cliIsStdinDash(arg: []const u8) bool {
@@ -2216,27 +2231,39 @@ pub fn main(init: std.process.Init.Minimal) !void {
         screenshot_path = null;
         dump_records = false;
         settle_images_ms = 0;
+        var end_of_opts = false;
         while (args_it.next()) |arg| {
-            if (cliIsHelp(arg)) {
+            if (!end_of_opts and std.mem.eql(u8, arg, "--")) {
+                end_of_opts = true;
+            } else if (!end_of_opts and cliIsHelp(arg)) {
                 cliWriteStdout(CLI_USAGE);
                 std.c.exit(0);
-            } else if (cliIsVersion(arg)) {
+            } else if (!end_of_opts and cliIsVersion(arg)) {
                 cliWriteStdout(CLI_VERSION_LINE);
                 std.c.exit(0);
-            } else if (cliIsStdinDash(arg)) {
+            } else if (!end_of_opts and cliIsStdinDash(arg)) {
                 if (stdin_dash or file_path != null) cliUsageError("unexpected extra document argument");
                 stdin_dash = true;
-            } else if (arg.len > 0 and arg[0] == '-') {
+            } else if (!end_of_opts and arg.len > 0 and arg[0] == '-') {
                 cliUsageError(arg);
-            } else if (file_path != null) {
+            } else if (stdin_dash or file_path != null) {
                 cliUsageError("unexpected extra document argument");
             } else {
                 file_path = arg;
             }
         }
     } else {
+        var end_of_opts = false;
         while (args_it.next()) |arg| {
-            if (cliIsHelp(arg)) {
+            if (end_of_opts) {
+                if (stdin_dash or file_path != null) {
+                    cliUsageError("unexpected extra document argument");
+                } else {
+                    file_path = arg;
+                }
+            } else if (std.mem.eql(u8, arg, "--")) {
+                end_of_opts = true;
+            } else if (cliIsHelp(arg)) {
                 cliWriteStdout(CLI_USAGE);
                 std.c.exit(0);
             } else if (cliIsVersion(arg)) {
@@ -2268,7 +2295,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // (the chain below ends in a usage error for those).
             if (arg.len > 0 and arg[0] == '-') {
                 if (!std.mem.startsWith(u8, arg, "--")) cliUsageError(arg);
-            } else if (file_path != null) {
+            } else if (stdin_dash or file_path != null) {
                 cliUsageError("unexpected extra document argument");
             } else {
                 file_path = arg;
@@ -2416,7 +2443,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             _ = std.c.write(std.posix.STDERR_FILENO, path.ptr, path.len);
             const nl = "\n";
             _ = std.c.write(std.posix.STDERR_FILENO, nl, nl.len);
-            return;
+            std.c.exit(1);
         };
         g_app.mapped_file = mapped;
         g_app.bytes = mapped.bytes;
@@ -3473,10 +3500,12 @@ test "cli surface: help/version/dash classification (issue #55)" {
     const t = std.testing;
     try t.expect(cliIsHelp("--help"));
     try t.expect(!cliIsHelp("--help=x"));
-    try t.expect(!cliIsHelp("-h"));
+    try t.expect(cliIsHelp("-h"));
     try t.expect(!cliIsHelp("--heap"));
     try t.expect(!cliIsHelp(""));
     try t.expect(cliIsVersion("--version"));
+    try t.expect(cliIsVersion("-V"));
+    try t.expect(!cliIsVersion("-v"));
     try t.expect(!cliIsVersion("--v"));
     try t.expect(!cliIsVersion("--version=x"));
     try t.expect(cliIsStdinDash("-"));

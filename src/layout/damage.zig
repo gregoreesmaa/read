@@ -184,6 +184,18 @@ pub const DamageTracker = struct {
         }
     }
 
+    /// Record a horizontal scroll change on a scrollable block (code block or
+    /// table). No-op when `old_scroll_x == new_scroll_x`. Marks the block rect
+    /// dirty when known, or falls back to full damage when `block_rect` is empty.
+    pub fn noteScrollXChange(self: *DamageTracker, old_scroll_x: f32, new_scroll_x: f32, block_rect: DirtyRect) void {
+        if (old_scroll_x == new_scroll_x) return;
+        if (block_rect.isEmpty()) {
+            self.markFull();
+        } else {
+            self.addRect(block_rect);
+        }
+    }
+
     pub fn boundingBox(self: *const DamageTracker) DirtyRect {
         var box: DirtyRect = .empty;
         for (self.rects[0..self.count]) |r| box = box.united(r);
@@ -549,4 +561,81 @@ test "damage: randomized keeps/clip agree with rect algebra" {
         const no = Damage.fromPending(false, 10.0, 10.0, 50.0, 50.0, 1200.0, 900.0);
         try std.testing.expect(no.full);
     }
+}
+
+test "damage: horizontal scroll marks damage and keeps wide scrolled code runs" {
+    const viewport = @import("viewport.zig");
+    const simd = @import("hot");
+
+    // Wide plain (un-highlighted) code block line exceeding content_width.
+    const doc =
+        \\```
+        \\0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        \\```
+    ;
+    var lines_buf: [16]simd.Line = undefined;
+    var fence: simd.FenceState = .{};
+    const n = simd.scanLines(doc, &lines_buf, &fence);
+    try std.testing.expect(n >= 3);
+
+    var cmds0: [64]viewport.DrawCommand = undefined;
+    const cfg0 = viewport.ViewportConfig{
+        .window_width = 800.0,
+        .window_height = 600.0,
+        .scroll_y = 0.0,
+    };
+    const count0 = viewport.layoutViewport(doc, lines_buf[0..n], cfg0, &cmds0);
+    try std.testing.expect(count0 > 0);
+
+    var block_rect: DirtyRect = .empty;
+    var max_scroll_x: f32 = 0.0;
+    var x0: f32 = 0.0;
+    var found0 = false;
+    for (cmds0[0..count0]) |c| {
+        if (c.kind == .register_scrollable_block) {
+            block_rect = .{ .x = c.rect.x, .y = c.rect.y, .w = c.rect.w, .h = c.rect.h };
+            max_scroll_x = c.max_scroll_x;
+        }
+        if (c.kind == .text_run) {
+            x0 = c.rect.x;
+            found0 = true;
+        }
+    }
+    try std.testing.expect(found0);
+    try std.testing.expect(max_scroll_x > 600.0);
+
+    // DamageTracker records horizontal scroll changes on the block.
+    var tracker = DamageTracker{};
+    tracker.noteScrollXChange(0.0, 0.0, block_rect);
+    try std.testing.expect(tracker.isEmpty());
+    tracker.noteScrollXChange(0.0, max_scroll_x, block_rect);
+    try std.testing.expect(!tracker.isEmpty());
+    try std.testing.expect(DirtyRect.contains(tracker.boundingBox(), block_rect));
+
+    // Empty block rect falls back to full damage.
+    var tracker_full = DamageTracker{};
+    tracker_full.noteScrollXChange(0.0, 120.0, .empty);
+    try std.testing.expect(tracker_full.full);
+
+    // Re-layout at full horizontal scroll: x shifts left by max_scroll_x, and
+    // partial damage on the right edge of the block must STILL keep the run.
+    var cfg1 = cfg0;
+    cfg1.block_scroll_x[0] = max_scroll_x;
+    var cmds1: [64]viewport.DrawCommand = undefined;
+    const count1 = viewport.layoutViewport(doc, lines_buf[0..n], cfg1, &cmds1);
+    const right_strip = Damage.partial(.{
+        .x = block_rect.x + block_rect.w - 40.0,
+        .y = block_rect.y,
+        .w = 40.0,
+        .h = block_rect.h,
+    }, .scroll);
+    var found1 = false;
+    for (cmds1[0..count1]) |c| {
+        if (c.kind == .text_run) {
+            try std.testing.expectApproxEqAbs(x0 - max_scroll_x, c.rect.x, 0.01);
+            try std.testing.expect(right_strip.keeps(c.rect.x, c.rect.y, c.rect.w, c.rect.h));
+            found1 = true;
+        }
+    }
+    try std.testing.expect(found1);
 }

@@ -34,8 +34,10 @@ fn strongOf(codepoint: u21) ?Strong {
         return .r;
     }
     // RTL presentation forms (visual-order legacy text still decodes here).
+    // Cap Arabic Presentation Forms-B at 0xFEFC so U+FEFF (BOM / ZWNBSP)
+    // remains neutral rather than flipping LTR paragraphs to RTL.
     if (codepoint >= 0xFB1D and codepoint <= 0xFDFD) return .r;
-    if (codepoint >= 0xFE70 and codepoint <= 0xFEFF) return .r;
+    if (codepoint >= 0xFE70 and codepoint <= 0xFEFC) return .r;
     // LTR: Latin/Greek/Cyrillic/Armenian blocks, Indic + Thai/Lao,
     // Georgian through NKo, CJK + Hangul + fullwidth forms.
     if (codepoint >= 0x00C0 and codepoint <= 0x058F) return .l;
@@ -124,4 +126,8 @@ test "bidi: rtl-first mixed lines resolve rtl" {
     // Invalid UTF-8 never panics and never resolves RTL by itself.
     try std.testing.expectEqual(Direction.ltr, baseDirection("\xFF\xFE invalid"));
     try std.testing.expectEqual(Direction.rtl, baseDirection("\xFF שלום"));
+    // UTF-8 BOM (U+FEFF) is neutral, never strong RTL.
+    try std.testing.expectEqual(@as(?Strong, null), firstStrong("\xEF\xBB\xBF"));
+    try std.testing.expectEqual(Direction.ltr, baseDirection("\xEF\xBB\xBFHello world"));
+    try std.testing.expectEqual(Direction.rtl, baseDirection("\xEF\xBB\xBFשלום"));
 }

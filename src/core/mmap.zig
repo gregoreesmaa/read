@@ -1,6 +1,55 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const win32 = struct {
+    const windows = std.os.windows;
+    const GENERIC_READ: u32 = 0x80000000;
+    const FILE_SHARE_READ: u32 = 0x00000001;
+    const FILE_SHARE_WRITE: u32 = 0x00000002;
+    const FILE_SHARE_DELETE: u32 = 0x00000004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+
+    extern "kernel32" fn CreateFileW(
+        lpFileName: [*:0]const u16,
+        dwDesiredAccess: u32,
+        dwShareMode: u32,
+        lpSecurityAttributes: ?*anyopaque,
+        dwCreationDisposition: u32,
+        dwFlagsAndAttributes: u32,
+        hTemplateFile: ?windows.HANDLE,
+    ) callconv(.winapi) windows.HANDLE;
+
+    extern "kernel32" fn GetFileType(hFile: windows.HANDLE) callconv(.winapi) u32;
+
+    extern "kernel32" fn GetFileSizeEx(
+        hFile: windows.HANDLE,
+        lpFileSize: *windows.LARGE_INTEGER,
+    ) callconv(.winapi) i32;
+
+    extern "kernel32" fn CreateFileMappingW(
+        hFile: windows.HANDLE,
+        lpFileMappingAttributes: ?*anyopaque,
+        flProtect: u32,
+        dwMaximumSizeHigh: u32,
+        dwMaximumSizeLow: u32,
+        lpName: ?[*:0]const u16,
+    ) callconv(.winapi) ?windows.HANDLE;
+
+    extern "kernel32" fn MapViewOfFile(
+        hFileMappingObject: windows.HANDLE,
+        dwDesiredAccess: u32,
+        dwFileOffsetHigh: u32,
+        dwFileOffsetLow: u32,
+        dwNumberOfBytesToMap: usize,
+    ) callconv(.winapi) ?*anyopaque;
+
+    extern "kernel32" fn UnmapViewOfFile(lpBaseAddress: *const anyopaque) callconv(.winapi) i32;
+};
+
 /// Zero-copy memory mapped file handle with zero wrapper overhead
 pub const MappedFile = struct {
     bytes: []const u8,
@@ -9,22 +58,30 @@ pub const MappedFile = struct {
     pub fn open(path: []const u8) !MappedFile {
         if (builtin.os.tag == .windows) {
             const windows = std.os.windows;
-            // Convert to UTF-16 on Windows
-            var path_w: [std.fs.max_path_bytes:0]u16 = undefined;
-            const len = try std.unicode.utf8ToUtf16Le(&path_w, path);
+            // Convert to NUL-terminated UTF-16 on Windows
+            var path_w: [4096]u16 = undefined;
+            if (path.len >= path_w.len) return error.NameTooLong;
+            const len = try std.unicode.utf8ToUtf16Le(path_w[0 .. path_w.len - 1], path);
             path_w[len] = 0;
+            const path_z: [*:0]const u16 = path_w[0..len :0].ptr;
 
-            const h_file = try windows.OpenFile(&path_w, .{
-                .dir = null,
-                .access_mask = windows.GENERIC_READ,
-                .share_access = windows.FILE_SHARE_READ,
-                .creation_disposition = windows.OPEN_EXISTING,
-                .filter = .{},
-                .follow_symlinks = true,
-            });
+            const h_file = win32.CreateFileW(
+                path_z,
+                win32.GENERIC_READ,
+                win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE | win32.FILE_SHARE_DELETE,
+                null,
+                win32.OPEN_EXISTING,
+                win32.FILE_ATTRIBUTE_NORMAL,
+                null,
+            );
+            if (h_file == windows.INVALID_HANDLE_VALUE) return error.OpenFailed;
             errdefer windows.CloseHandle(h_file);
 
-            const size = try windows.GetFileSizeEx(h_file);
+            if (win32.GetFileType(h_file) != win32.FILE_TYPE_DISK) return error.NotRegularFile;
+
+            var size_li: windows.LARGE_INTEGER = 0;
+            if (win32.GetFileSizeEx(h_file, &size_li) == 0 or size_li < 0) return error.StatFailed;
+            const size: usize = @intCast(size_li);
             if (size == 0) {
                 return MappedFile{
                     .bytes = &[_]u8{},
@@ -32,41 +89,41 @@ pub const MappedFile = struct {
                 };
             }
 
-            const h_map = try windows.CreateFileMapping(
+            const h_map = win32.CreateFileMappingW(
                 h_file,
                 null,
-                windows.PAGE_READONLY,
+                win32.PAGE_READONLY,
                 0,
                 0,
                 null,
-            );
+            ) orelse return error.MapFailed;
             defer windows.CloseHandle(h_map);
 
-            const ptr = try windows.MapViewOfFile(
+            const ptr = win32.MapViewOfFile(
                 h_map,
-                windows.FILE_MAP_READ,
+                win32.FILE_MAP_READ,
                 0,
                 0,
-                @intCast(size),
-            );
+                size,
+            ) orelse return error.MapFailed;
 
             return MappedFile{
-                .bytes = @as([*]const u8, @ptrCast(ptr))[0..@intCast(size)],
+                .bytes = @as([*]const u8, @ptrCast(ptr))[0..size],
                 .fd = h_file,
             };
         } else {
-            // Direct POSIX syscalls
+            // Direct POSIX syscalls (NONBLOCK avoids hanging on FIFOs before S_ISREG check)
             const fd = try std.posix.openat(
                 std.posix.AT.FDCWD,
                 path,
-                .{ .ACCMODE = .RDONLY },
+                .{ .ACCMODE = .RDONLY, .NONBLOCK = true },
                 0,
             );
             errdefer _ = std.c.close(fd);
 
-            // File size without a trailing dependency on libc::fstat, which
-            // Zig 0.16 leaves void on Linux. The Linux arm uses the same
-            // statx(AT_EMPTY_PATH) query as std.Io.Threaded.fileLength.
+            // File size and regular-file check without a trailing dependency on
+            // libc::fstat, which Zig 0.16 leaves void on Linux. The Linux arm
+            // uses the same statx(AT_EMPTY_PATH) query as std.Io.Threaded.fileLength.
             const size: usize = if (builtin.os.tag == .linux) blk: {
                 const linux = std.os.linux;
                 var sx = std.mem.zeroes(linux.Statx);
@@ -74,14 +131,16 @@ pub const MappedFile = struct {
                     fd,
                     "",
                     linux.AT.EMPTY_PATH,
-                    .{ .SIZE = true },
+                    .{ .SIZE = true, .TYPE = true },
                     &sx,
                 ));
-                if (err != .SUCCESS or !sx.mask.SIZE) return error.StatFailed;
+                if (err != .SUCCESS or !sx.mask.SIZE or !sx.mask.TYPE) return error.StatFailed;
+                if (!linux.S.ISREG(sx.mode)) return error.NotRegularFile;
                 break :blk @intCast(sx.size);
             } else blk: {
                 var stat: std.c.Stat = undefined;
                 if (std.c.fstat(fd, &stat) != 0) return error.StatFailed;
+                if (!std.c.S.ISREG(stat.mode)) return error.NotRegularFile;
                 break :blk @intCast(stat.size);
             };
 
@@ -134,7 +193,7 @@ pub const MappedFile = struct {
     pub fn close(self: *MappedFile) void {
         if (self.bytes.len > 0) {
             if (builtin.os.tag == .windows) {
-                _ = std.os.windows.UnmapViewOfFile(self.bytes.ptr);
+                _ = win32.UnmapViewOfFile(self.bytes.ptr);
             } else {
                 std.posix.munmap(@alignCast(self.bytes));
             }
@@ -212,7 +271,7 @@ pub fn goldilocksWindow(
     const below = window_hint_bytes * goldilocks_screens_below;
     return .{
         .start = if (visible_start > above) visible_start - above else 0,
-        .end = @min(if (visible_end > total_len - below) total_len else visible_end + below, total_len),
+        .end = @min(if (visible_end > total_len -| below) total_len else visible_end + below, total_len),
     };
 }
 
@@ -255,15 +314,8 @@ test "mmap: cold-start advise leaves bytes intact, safe on empty" {
     // the same zero-copy bytes before and after.
     const path = "mmap_advise_test.md";
     const content = "# Cold Start\nscan me twice\n";
-    const fd = try std.posix.openat(
-        std.posix.AT.FDCWD,
-        path,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
-        0o644,
-    );
-    _ = std.c.write(fd, content.ptr, content.len);
-    _ = std.c.close(fd);
-    defer _ = std.c.unlink(path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = content });
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
 
     var mapped = try MappedFile.open(path);
     defer mapped.close();
@@ -273,19 +325,14 @@ test "mmap: cold-start advise leaves bytes intact, safe on empty" {
     // Large mapping (past the WILLNEED cap): exercises the real page-aligned
     // syscall path; content must still be bit-identical afterwards.
     const big_path = "mmap_advise_big_test.md";
-    const big_fd = try std.posix.openat(
-        std.posix.AT.FDCWD,
-        big_path,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
-        0o644,
-    );
+    var big_file = try std.Io.Dir.cwd().createFile(std.testing.io, big_path, .{});
     var written: usize = 0;
     while (written < willneed_window_bytes + 64 * 1024) {
-        _ = std.c.write(big_fd, content.ptr, content.len);
+        try big_file.writeStreamingAll(std.testing.io, content);
         written += content.len;
     }
-    _ = std.c.close(big_fd);
-    defer _ = std.c.unlink(big_path);
+    big_file.close(std.testing.io);
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, big_path) catch {};
 
     var big = try MappedFile.open(big_path);
     defer big.close();
@@ -322,10 +369,11 @@ pub fn releaseOutsideWindow(bytes: []const u8, keep_start: usize, keep_end: usiz
     const base = @intFromPtr(bytes.ptr);
     const page = runtimePageSize();
 
-    // Head: [0, alignDown(keep_start)) -- whole pages strictly before the window.
+    // Head: [alignUp(base), alignDown(keep_start)) -- whole pages strictly before the window.
+    const head_start = std.mem.alignForward(usize, base, page);
     const head_end = std.mem.alignBackward(usize, base + ks, page);
-    if (head_end > base) {
-        dontNeedRange(base, head_end - base);
+    if (head_end > head_start) {
+        dontNeedRange(head_start, head_end - head_start);
     }
 
     // Tail: [alignUp(keep_end), len) -- whole pages strictly after the window.

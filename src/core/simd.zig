@@ -55,8 +55,15 @@ pub const timing_gate_backoff_ns: u64 = 2_000_000;
 /// Backoff nap between uncleared timing-gate attempts (see above). Test-only
 /// measurement hygiene; never on a hot path.
 pub fn timingGateBackoff() void {
-    const req = std.posix.timespec{ .sec = 0, .nsec = @intCast(timing_gate_backoff_ns) };
-    _ = std.c.nanosleep(&req, null);
+    if (builtin.os.tag == .windows) {
+        const win32 = struct {
+            extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
+        };
+        win32.Sleep(1);
+    } else {
+        const req = std.posix.timespec{ .sec = 0, .nsec = @intCast(timing_gate_backoff_ns) };
+        _ = std.c.nanosleep(&req, null);
+    }
 }
 
 pub const BlockType = enum(u5) {
@@ -112,22 +119,21 @@ inline fn emitNewlines(
     var ls = line_start;
     var mask = bitmask;
     while (mask != 0) {
+        if (line_count.* >= lines_out.len or ls > std.math.maxInt(u32)) return ls;
         const tz = @ctz(mask);
         const nl_pos = base + tz;
 
-        if (line_count.* < lines_out.len) {
-            var end_pos = nl_pos;
-            if (end_pos > ls and bytes[end_pos - 1] == '\r') {
-                end_pos -= 1;
-            }
-            lines_out[line_count.*] = classifyLine(
-                bytes[ls..end_pos],
-                @as(u32, @intCast(ls)),
-                in_code_fence_state,
-                in_comment_state,
-            );
-            line_count.* += 1;
+        var end_pos = nl_pos;
+        if (end_pos > ls and bytes[end_pos - 1] == '\r') {
+            end_pos -= 1;
         }
+        lines_out[line_count.*] = classifyLine(
+            bytes[ls..end_pos],
+            @as(u32, @intCast(ls)),
+            in_code_fence_state,
+            in_comment_state,
+        );
+        line_count.* += 1;
 
         ls = nl_pos + 1;
         mask &= mask - 1;
@@ -192,68 +198,73 @@ pub fn scanLines(
     const nl_vec: ByteVec = @splat('\n');
     const pipe_vec: ByteVec = @splat('|');
 
+    if (lines_out.len == 0) return 0;
+
     // 128-byte quad-vector loop: four compares per iteration keep multiple
     // vector units busy (ILP) while staying on low-power SIMD, and a single
     // combined branch skips bit-twiddling entirely for text without newlines.
-    while (i + 4 * VecSize <= len) {
-        const chunk0: ByteVec = bytes[i..][0..VecSize].*;
-        const chunk1: ByteVec = bytes[i + VecSize ..][0..VecSize].*;
-        const chunk2: ByteVec = bytes[i + 2 * VecSize ..][0..VecSize].*;
-        const chunk3: ByteVec = bytes[i + 3 * VecSize ..][0..VecSize].*;
-        const matches0: @Vector(VecSize, bool) = (chunk0 == nl_vec);
-        const matches1: @Vector(VecSize, bool) = (chunk1 == nl_vec);
-        const matches2: @Vector(VecSize, bool) = (chunk2 == nl_vec);
-        const matches3: @Vector(VecSize, bool) = (chunk3 == nl_vec);
-        const bitmask0: MaskType = @as(MaskType, @bitCast(matches0));
-        const bitmask1: MaskType = @as(MaskType, @bitCast(matches1));
-        const bitmask2: MaskType = @as(MaskType, @bitCast(matches2));
-        const bitmask3: MaskType = @as(MaskType, @bitCast(matches3));
-        if (!saw_pipe) {
-            const p0: MaskType = @as(MaskType, @bitCast(@as(@Vector(VecSize, bool), chunk0 == pipe_vec)));
-            const p1: MaskType = @as(MaskType, @bitCast(@as(@Vector(VecSize, bool), chunk1 == pipe_vec)));
-            const p2: MaskType = @as(MaskType, @bitCast(@as(@Vector(VecSize, bool), chunk2 == pipe_vec)));
-            const p3: MaskType = @as(MaskType, @bitCast(@as(@Vector(VecSize, bool), chunk3 == pipe_vec)));
-            saw_pipe = (p0 | p1 | p2 | p3) != 0;
+    scan: {
+        while (i + 4 * VecSize <= len) {
+            const chunk0: ByteVec = bytes[i..][0..VecSize].*;
+            const chunk1: ByteVec = bytes[i + VecSize ..][0..VecSize].*;
+            const chunk2: ByteVec = bytes[i + 2 * VecSize ..][0..VecSize].*;
+            const chunk3: ByteVec = bytes[i + 3 * VecSize ..][0..VecSize].*;
+            const matches0: @Vector(VecSize, bool) = (chunk0 == nl_vec);
+            const matches1: @Vector(VecSize, bool) = (chunk1 == nl_vec);
+            const matches2: @Vector(VecSize, bool) = (chunk2 == nl_vec);
+            const matches3: @Vector(VecSize, bool) = (chunk3 == nl_vec);
+            const bitmask0: MaskType = @as(MaskType, @bitCast(matches0));
+            const bitmask1: MaskType = @as(MaskType, @bitCast(matches1));
+            const bitmask2: MaskType = @as(MaskType, @bitCast(matches2));
+            const bitmask3: MaskType = @as(MaskType, @bitCast(matches3));
+            if (!saw_pipe) {
+                const p0: MaskType = @as(MaskType, @bitCast(@as(@Vector(VecSize, bool), chunk0 == pipe_vec)));
+                const p1: MaskType = @as(MaskType, @bitCast(@as(@Vector(VecSize, bool), chunk1 == pipe_vec)));
+                const p2: MaskType = @as(MaskType, @bitCast(@as(@Vector(VecSize, bool), chunk2 == pipe_vec)));
+                const p3: MaskType = @as(MaskType, @bitCast(@as(@Vector(VecSize, bool), chunk3 == pipe_vec)));
+                saw_pipe = (p0 | p1 | p2 | p3) != 0;
+            }
+
+            if ((bitmask0 | bitmask1 | bitmask2 | bitmask3) != 0) {
+                if (bitmask0 != 0) {
+                    line_start = emitNewlines(bytes, i, bitmask0, line_start, lines_out, &line_count, in_code_fence_state, in_comment_state);
+                }
+                if (bitmask1 != 0) {
+                    line_start = emitNewlines(bytes, i + VecSize, bitmask1, line_start, lines_out, &line_count, in_code_fence_state, in_comment_state);
+                }
+                if (bitmask2 != 0) {
+                    line_start = emitNewlines(bytes, i + 2 * VecSize, bitmask2, line_start, lines_out, &line_count, in_code_fence_state, in_comment_state);
+                }
+                if (bitmask3 != 0) {
+                    line_start = emitNewlines(bytes, i + 3 * VecSize, bitmask3, line_start, lines_out, &line_count, in_code_fence_state, in_comment_state);
+                }
+                if (line_count >= lines_out.len or line_start > std.math.maxInt(u32)) break :scan;
+            }
+            i += 4 * VecSize;
         }
 
-        if ((bitmask0 | bitmask1 | bitmask2 | bitmask3) != 0) {
-            if (bitmask0 != 0) {
-                line_start = emitNewlines(bytes, i, bitmask0, line_start, lines_out, &line_count, in_code_fence_state, in_comment_state);
+        // 32-byte single-vector remainder
+        while (i + VecSize <= len) {
+            const chunk: ByteVec = bytes[i..][0..VecSize].*;
+            const matches: @Vector(VecSize, bool) = (chunk == nl_vec);
+            const bitmask: MaskType = @as(MaskType, @bitCast(matches));
+            if (!saw_pipe) {
+                const pm: MaskType = @as(MaskType, @bitCast(@as(@Vector(VecSize, bool), chunk == pipe_vec)));
+                saw_pipe = pm != 0;
             }
-            if (bitmask1 != 0) {
-                line_start = emitNewlines(bytes, i + VecSize, bitmask1, line_start, lines_out, &line_count, in_code_fence_state, in_comment_state);
-            }
-            if (bitmask2 != 0) {
-                line_start = emitNewlines(bytes, i + 2 * VecSize, bitmask2, line_start, lines_out, &line_count, in_code_fence_state, in_comment_state);
-            }
-            if (bitmask3 != 0) {
-                line_start = emitNewlines(bytes, i + 3 * VecSize, bitmask3, line_start, lines_out, &line_count, in_code_fence_state, in_comment_state);
-            }
-        }
-        i += 4 * VecSize;
-    }
 
-    // 32-byte single-vector remainder
-    while (i + VecSize <= len) {
-        const chunk: ByteVec = bytes[i..][0..VecSize].*;
-        const matches: @Vector(VecSize, bool) = (chunk == nl_vec);
-        const bitmask: MaskType = @as(MaskType, @bitCast(matches));
-        if (!saw_pipe) {
-            const pm: MaskType = @as(MaskType, @bitCast(@as(@Vector(VecSize, bool), chunk == pipe_vec)));
-            saw_pipe = pm != 0;
+            if (bitmask != 0) {
+                line_start = emitNewlines(bytes, i, bitmask, line_start, lines_out, &line_count, in_code_fence_state, in_comment_state);
+                if (line_count >= lines_out.len or line_start > std.math.maxInt(u32)) break :scan;
+            }
+            i += VecSize;
         }
 
-        if (bitmask != 0) {
-            line_start = emitNewlines(bytes, i, bitmask, line_start, lines_out, &line_count, in_code_fence_state, in_comment_state);
-        }
-        i += VecSize;
-    }
-
-    // Scalar tail for remainder
-    while (i < len) : (i += 1) {
-        if (!saw_pipe and bytes[i] == '|') saw_pipe = true;
-        if (bytes[i] == '\n') {
-            if (line_count < lines_out.len) {
+        // Scalar tail for remainder
+        while (i < len) : (i += 1) {
+            if (!saw_pipe and bytes[i] == '|') saw_pipe = true;
+            if (bytes[i] == '\n') {
+                if (line_count >= lines_out.len or line_start > std.math.maxInt(u32)) break :scan;
                 var end_pos = i;
                 if (end_pos > line_start and bytes[end_pos - 1] == '\r') {
                     end_pos -= 1;
@@ -265,21 +276,22 @@ pub fn scanLines(
                     in_comment_state,
                 );
                 line_count += 1;
+                line_start = i + 1;
+                if (line_count >= lines_out.len or line_start > std.math.maxInt(u32)) break :scan;
             }
-            line_start = i + 1;
         }
-    }
 
-    // Final line without trailing newline
-    if (line_start < len and line_count < lines_out.len) {
-        const line_bytes = bytes[line_start..len];
-        lines_out[line_count] = classifyLineTail(
-            line_bytes,
-            @as(u32, @intCast(line_start)),
-            in_code_fence_state,
-            in_comment_state,
-        );
-        line_count += 1;
+        // Final line without trailing newline
+        if (line_start < len and line_count < lines_out.len and line_start <= std.math.maxInt(u32)) {
+            const line_bytes = bytes[line_start..len];
+            lines_out[line_count] = classifyLineTail(
+                line_bytes,
+                @as(u32, @intCast(line_start)),
+                in_code_fence_state,
+                in_comment_state,
+            );
+            line_count += 1;
+        }
     }
 
     // Frontmatter lines hide (zero-height, like html_hidden details tags).
@@ -337,21 +349,23 @@ fn isSpacedHr(trimmed: []const u8, marker: u8) bool {
 /// (every strict benchmark doc) pay one predictable branch.
 fn frontmatterEnd(bytes: []const u8) ?usize {
     if (bytes.len < 3 or bytes[0] != '-' or bytes[1] != '-' or bytes[2] != '-') return null;
+    const max_frontmatter_bytes: usize = 64 * 1024;
+    const scan_limit = @min(bytes.len, max_frontmatter_bytes);
     var p: usize = 3;
-    while (p < bytes.len and (bytes[p] == ' ' or bytes[p] == '\t')) : (p += 1) {}
-    if (p < bytes.len and bytes[p] == '\r') p += 1;
-    if (p >= bytes.len or bytes[p] != '\n') return null;
+    while (p < scan_limit and (bytes[p] == ' ' or bytes[p] == '\t')) : (p += 1) {}
+    if (p < scan_limit and bytes[p] == '\r') p += 1;
+    if (p >= scan_limit or bytes[p] != '\n') return null;
     p += 1;
     var saw_pair = false;
-    while (p < bytes.len) {
+    while (p < scan_limit) {
         var q = p;
-        while (q < bytes.len and (bytes[q] == ' ' or bytes[q] == '\t')) : (q += 1) {}
-        if (q + 3 <= bytes.len) {
+        while (q < scan_limit and (bytes[q] == ' ' or bytes[q] == '\t')) : (q += 1) {}
+        if (q < scan_limit and q + 3 <= bytes.len) {
             const is_dash = bytes[q] == '-' and bytes[q + 1] == '-' and bytes[q + 2] == '-';
             const is_dots = bytes[q] == '.' and bytes[q + 1] == '.' and bytes[q + 2] == '.';
             if (is_dash or is_dots) {
                 var r = q + 3;
-                while (r < bytes.len and (bytes[r] == ' ' or bytes[r] == '\t')) : (r += 1) {}
+                while (r < scan_limit and (bytes[r] == ' ' or bytes[r] == '\t')) : (r += 1) {}
                 if (r < bytes.len and bytes[r] == '\r') r += 1;
                 if (r >= bytes.len or bytes[r] == '\n') {
                     // The first candidate block decides: no pair so far
@@ -368,11 +382,12 @@ fn frontmatterEnd(bytes: []const u8) ?usize {
         }
         if (!saw_pair) {
             var e = p;
-            while (e < bytes.len and bytes[e] != '\n') : (e += 1) {}
+            while (e < scan_limit and bytes[e] != '\n') : (e += 1) {}
+            if (e == scan_limit and e < bytes.len and bytes[e] != '\n') return null;
             saw_pair = isPairLine(bytes[p..e]);
         }
-        while (p < bytes.len and bytes[p] != '\n') : (p += 1) {}
-        if (p < bytes.len) p += 1;
+        while (p < scan_limit and bytes[p] != '\n') : (p += 1) {}
+        if (p < scan_limit) p += 1;
     }
     return null;
 }

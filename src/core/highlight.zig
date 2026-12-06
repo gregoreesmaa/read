@@ -45,6 +45,9 @@ pub const Lang = enum {
     sql,
     lua,
     latex,
+    json,
+    yaml,
+    toml,
 };
 
 pub const Class = enum {
@@ -92,18 +95,23 @@ const lang_names = [_]struct { name: []const u8, lang: Lang }{
     .{ .name = "zig", .lang = .zig },
     .{ .name = "c", .lang = .c },
     .{ .name = "python", .lang = .python },
+    .{ .name = "py", .lang = .python },
     .{ .name = "js", .lang = .js },
     .{ .name = "javascript", .lang = .js },
+    .{ .name = "jsx", .lang = .js },
     .{ .name = "bash", .lang = .bash },
     .{ .name = "sh", .lang = .bash },
     .{ .name = "shell", .lang = .bash },
     .{ .name = "diff", .lang = .diff },
     .{ .name = "ts", .lang = .ts },
     .{ .name = "typescript", .lang = .ts },
+    .{ .name = "tsx", .lang = .ts },
     .{ .name = "rust", .lang = .rust },
+    .{ .name = "rs", .lang = .rust },
     .{ .name = "go", .lang = .go },
     .{ .name = "java", .lang = .java },
     .{ .name = "ruby", .lang = .ruby },
+    .{ .name = "rb", .lang = .ruby },
     .{ .name = "swift", .lang = .swift },
     .{ .name = "kotlin", .lang = .kotlin },
     .{ .name = "php", .lang = .php },
@@ -111,6 +119,7 @@ const lang_names = [_]struct { name: []const u8, lang: Lang }{
     .{ .name = "c++", .lang = .cpp },
     .{ .name = "csharp", .lang = .csharp },
     .{ .name = "c#", .lang = .csharp },
+    .{ .name = "cs", .lang = .csharp },
     .{ .name = "html", .lang = .html },
     .{ .name = "css", .lang = .css },
     .{ .name = "sql", .lang = .sql },
@@ -118,15 +127,19 @@ const lang_names = [_]struct { name: []const u8, lang: Lang }{
     .{ .name = "latex", .lang = .latex },
     .{ .name = "tex", .lang = .latex },
     .{ .name = "katex", .lang = .latex },
+    .{ .name = "json", .lang = .json },
+    .{ .name = "yaml", .lang = .yaml },
+    .{ .name = "yml", .lang = .yaml },
+    .{ .name = "toml", .lang = .toml },
 };
 
 /// Language from a raw fence-start line: first info-string token via the
-/// shared fenceToken scanner, exact match.
+/// shared fenceToken scanner, ASCII case-insensitive match.
 pub fn langFromFenceLine(line: []const u8) Lang {
     const token = fenceToken(line);
     if (token.len == 0) return .none;
     for (lang_names) |e| {
-        if (std.mem.eql(u8, token, e.name)) return e.lang;
+        if (std.ascii.eqlIgnoreCase(token, e.name)) return e.lang;
     }
     return .none;
 }
@@ -174,6 +187,10 @@ const sql_keywords = "SELECT select FROM from WHERE where AND and OR or NOT not 
 
 const lua_keywords = "function end return if then else elseif while for in do local nil true false and or not break";
 
+const json_keywords = "true false null";
+const yaml_keywords = "true false null";
+const toml_keywords = "true false";
+
 fn blobFor(lang: Lang) []const u8 {
     return switch (lang) {
         .zig => zig_keywords,
@@ -195,6 +212,9 @@ fn blobFor(lang: Lang) []const u8 {
         .css => css_keywords,
         .sql => sql_keywords,
         .lua => lua_keywords,
+        .json => json_keywords,
+        .yaml => yaml_keywords,
+        .toml => toml_keywords,
         // LaTeX commands are structural (`\name`), not lexical: the
         // dedicated tokenizer below needs no keyword blob.
         .none, .diff, .latex => "",
@@ -279,15 +299,46 @@ const Tokenizer = struct {
     }
 };
 
+/// End offset (past closing `'`) of a Rust character literal starting at `p`
+/// (`'x'`, `'\n'`, `'\''`, `'\x7f'`, `'\u{1F600}'`, `'é'`), or null when `'`
+/// opens a lifetime/label (`'a`, `'static`, `'outer:`).
+fn rustCharLiteralEnd(line: []const u8, p: usize) ?usize {
+    if (p + 1 >= line.len) return null;
+    const next = line[p + 1];
+    if (next == '\\') {
+        if (p + 2 >= line.len) return null;
+        const esc = line[p + 2];
+        if (esc == 'x') {
+            if (p + 5 < line.len and line[p + 5] == '\'') return p + 6;
+            return null;
+        }
+        if (esc == 'u' and p + 3 < line.len and line[p + 3] == '{') {
+            var q = p + 4;
+            while (q < line.len and line[q] != '}' and q - (p + 4) <= 8) : (q += 1) {}
+            if (q < line.len and line[q] == '}' and q + 1 < line.len and line[q + 1] == '\'') {
+                return q + 2;
+            }
+            return null;
+        }
+        if (p + 3 < line.len and line[p + 3] == '\'') return p + 4;
+        return null;
+    }
+    if (next == '\'') return null;
+    const clen: usize = if (next < 0x80)
+        1
+    else
+        std.unicode.utf8ByteSequenceLength(next) catch 1;
+    if (p + 1 + clen < line.len and line[p + 1 + clen] == '\'') {
+        return p + 1 + clen + 1;
+    }
+    return null;
+}
+
 /// Tokenize one code line. Returns null when the line must render as a
-/// plain run (unsupported language, tab/non-ASCII content, or segment
-/// overflow). Otherwise returns segments covering the line; an empty
-/// slice means an empty line.
+/// plain run (unsupported language or segment overflow). Otherwise returns
+/// segments covering the line; an empty slice means an empty line.
 pub fn tokenize(lang: Lang, line: []const u8, out: []Segment) ?[]Segment {
     if (lang == .none) return null;
-    for (line) |c| {
-        if (c == '\t' or c >= 0x80) return null;
-    }
     if (lang == .diff) return tokenizeDiff(line, out);
     if (lang == .latex) return tokenizeLatex(line, out);
 
@@ -295,11 +346,11 @@ pub fn tokenize(lang: Lang, line: []const u8, out: []Segment) ?[]Segment {
         lang == .rust or lang == .go or lang == .java or lang == .swift or
         lang == .kotlin or lang == .php or lang == .cpp or lang == .csharp;
     const line_comment_slash = c_like;
-    const line_comment_hash = lang == .python or lang == .bash or lang == .ruby;
+    const line_comment_hash = lang == .python or lang == .bash or lang == .ruby or lang == .php or lang == .yaml or lang == .toml;
     const line_comment_dash = lang == .sql or lang == .lua;
     const block_comment = c_like or lang == .css or lang == .sql;
     const block_html = lang == .html;
-    const backtick = lang == .js or lang == .ts;
+    const backtick = lang == .js or lang == .ts or lang == .go;
 
     var t = Tokenizer{ .line = line, .out = out };
     var p: usize = 0;
@@ -377,12 +428,25 @@ pub fn tokenize(lang: Lang, line: []const u8, out: []Segment) ?[]Segment {
             continue;
         }
         // Strings.
+        if (lang == .rust and c == '\'') {
+            if (rustCharLiteralEnd(line, p)) |end| {
+                if (!t.pushRun(p, .string)) return null;
+                t.seg_class = .string;
+                if (!t.pushRun(end, .plain)) return null;
+                t.seg_class = .plain;
+                p = end;
+                continue;
+            }
+            p += 1;
+            continue;
+        }
         const is_dq = c == '"';
-        const is_sq = c == '\'';
+        const is_sq = c == '\'' and lang != .json;
         const is_bt = backtick and c == '`';
         if (is_dq or is_sq or is_bt) {
-            // Bash single-quotes take no escapes; everything else does.
-            const escapes = !(lang == .bash and is_sq);
+            // Bash/YAML/TOML single-quotes and Go raw backtick strings take no
+            // backslash escapes; everything else does.
+            const escapes = !((is_sq and (lang == .bash or lang == .yaml or lang == .toml)) or (is_bt and lang == .go));
             if (!t.pushRun(p, .string)) return null;
             t.seg_class = .string;
             var q = p + 1;
@@ -506,7 +570,7 @@ test "fence info string language detection" {
     try std.testing.expectEqual(Lang.c, langFromFenceLine("```c"));
     try std.testing.expectEqual(Lang.diff, langFromFenceLine("```diff"));
     try std.testing.expectEqual(Lang.none, langFromFenceLine("```"));
-    try std.testing.expectEqual(Lang.none, langFromFenceLine("```ZIG"));
+    try std.testing.expectEqual(Lang.zig, langFromFenceLine("```ZIG"));
     try std.testing.expectEqual(Lang.none, langFromFenceLine("not a fence"));
 }
 
@@ -519,8 +583,8 @@ test "fenceToken scanner edges agree with lang mapping" {
     try std.testing.expectEqualStrings("", fenceToken("  "));
     try std.testing.expectEqualStrings("", fenceToken("``mermaid"));
     try std.testing.expectEqualStrings("ZIG", fenceToken("```ZIG"));
-    // Case-sensitive mapping still falls back on unknown-case tokens.
-    try std.testing.expectEqual(Lang.none, langFromFenceLine("```ZIG"));
+    // Case-insensitive mapping resolves ASCII uppercase tokens.
+    try std.testing.expectEqual(Lang.zig, langFromFenceLine("```ZIG"));
     try std.testing.expectEqual(Lang.none, langFromFenceLine("```"));
 }
 
@@ -547,15 +611,25 @@ test "fence info string top-20 detection and aliases" {
     try std.testing.expectEqual(Lang.bash, langFromFenceLine("```shell"));
     try std.testing.expectEqual(Lang.cpp, langFromFenceLine("```c++"));
     try std.testing.expectEqual(Lang.csharp, langFromFenceLine("```c#"));
-    // Unknown languages still fall back to the plain run.
+    try std.testing.expectEqual(Lang.python, langFromFenceLine("```py"));
+    try std.testing.expectEqual(Lang.rust, langFromFenceLine("```rs"));
+    try std.testing.expectEqual(Lang.ruby, langFromFenceLine("```rb"));
+    try std.testing.expectEqual(Lang.csharp, langFromFenceLine("```cs"));
+    try std.testing.expectEqual(Lang.js, langFromFenceLine("```jsx"));
+    try std.testing.expectEqual(Lang.ts, langFromFenceLine("```tsx"));
+    try std.testing.expectEqual(Lang.json, langFromFenceLine("```json"));
+    try std.testing.expectEqual(Lang.yaml, langFromFenceLine("```yaml"));
+    try std.testing.expectEqual(Lang.yaml, langFromFenceLine("```yml"));
+    try std.testing.expectEqual(Lang.toml, langFromFenceLine("```toml"));
+    // Unknown languages still fall back to the plain run; uppercase known names resolve.
     try std.testing.expectEqual(Lang.none, langFromFenceLine("```haskell"));
-    try std.testing.expectEqual(Lang.none, langFromFenceLine("```RUST"));
+    try std.testing.expectEqual(Lang.rust, langFromFenceLine("```RUST"));
     // LaTeX spellings resolve to the latex family (highlighted code,
     // never a math plugin render).
     try std.testing.expectEqual(Lang.latex, langFromFenceLine("```latex"));
     try std.testing.expectEqual(Lang.latex, langFromFenceLine("```tex"));
     try std.testing.expectEqual(Lang.latex, langFromFenceLine("```katex"));
-    try std.testing.expectEqual(Lang.none, langFromFenceLine("```LATEX"));
+    try std.testing.expectEqual(Lang.latex, langFromFenceLine("```LATEX"));
 }
 
 test "latex tints commands and comments" {
@@ -769,9 +843,25 @@ test "plain fallback cases" {
     var buf: [MAX_SEGMENTS]Segment = undefined;
     // Unknown language.
     try std.testing.expect(tokenize(.none, "const x = 1;", &buf) == null);
-    // Tab or non-ASCII bails to the plain run.
-    try std.testing.expect(tokenize(.zig, "const\tx = 1;", &buf) == null);
-    try std.testing.expect(tokenize(.zig, "const x = \"héllo\";", &buf) == null);
+    // Tabs and UTF-8 bytes tokenize instead of bailing to plain.
+    {
+        const line = "const\tx = 1;";
+        const segs = tokenize(.zig, line, &buf).?;
+        try std.testing.expectEqual(Class.keyword, segs[0].class);
+        try std.testing.expectEqualStrings("const", textOf(line, segs[0]));
+    }
+    {
+        const line = "const x = \"héllo\"; // café";
+        const segs = tokenize(.zig, line, &buf).?;
+        var saw_str = false;
+        var saw_cmt = false;
+        for (segs) |sg| {
+            if (std.mem.eql(u8, textOf(line, sg), "\"héllo\"")) saw_str = sg.class == .string;
+            if (std.mem.eql(u8, textOf(line, sg), "// café")) saw_cmt = sg.class == .comment;
+        }
+        try std.testing.expect(saw_str);
+        try std.testing.expect(saw_cmt);
+    }
     // Segment overflow bails rather than truncating colors.
     var long: [512]u8 = undefined;
     const unit = "a\"b\" ";
@@ -783,4 +873,78 @@ test "plain fallback cases" {
     // Empty line yields no segments (renderer emits the plain run).
     const empty = tokenize(.zig, "", &buf).?;
     try std.testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+test "rust lifetimes vs char literals, php # comments, go raw backticks, json/yaml/toml" {
+    var buf: [MAX_SEGMENTS]Segment = undefined;
+    // Rust lifetimes do not open string spans; char literals do.
+    {
+        const line = "fn f<'a>(x: &'a str) -> char { '\\n' } // 'x'";
+        const segs = tokenize(.rust, line, &buf).?;
+        var saw_char = false;
+        var saw_cmt = false;
+        for (segs) |sg| {
+            const txt = textOf(line, sg);
+            if (sg.class == .string) {
+                try std.testing.expectEqualStrings("'\\n'", txt);
+                saw_char = true;
+            }
+            if (sg.class == .comment) saw_cmt = std.mem.eql(u8, txt, "// 'x'");
+        }
+        try std.testing.expect(saw_char);
+        try std.testing.expect(saw_cmt);
+    }
+    {
+        const line = "let c = 'x';";
+        const segs = tokenize(.rust, line, &buf).?;
+        var saw_x = false;
+        for (segs) |sg| {
+            if (std.mem.eql(u8, textOf(line, sg), "'x'")) saw_x = sg.class == .string;
+        }
+        try std.testing.expect(saw_x);
+    }
+    // PHP `#` line comment.
+    {
+        const line = "echo 1; # note";
+        const segs = tokenize(.php, line, &buf).?;
+        try std.testing.expectEqual(Class.keyword, segs[0].class);
+        try std.testing.expectEqual(Class.comment, segs[segs.len - 1].class);
+        try std.testing.expectEqualStrings("# note", textOf(line, segs[segs.len - 1]));
+    }
+    // Go raw backtick strings take no escapes (trailing backslash closes cleanly).
+    {
+        const line = "var s = `raw\\`; return";
+        const segs = tokenize(.go, line, &buf).?;
+        var saw_raw = false;
+        var saw_ret = false;
+        for (segs) |sg| {
+            if (std.mem.eql(u8, textOf(line, sg), "`raw\\`")) saw_raw = sg.class == .string;
+            if (std.mem.eql(u8, textOf(line, sg), "return")) saw_ret = sg.class == .keyword;
+        }
+        try std.testing.expect(saw_raw);
+        try std.testing.expect(saw_ret);
+    }
+    // JSON, YAML, TOML basic lexing.
+    {
+        const line = "{\"ok\": true, \"n\": 42}";
+        const segs = tokenize(.json, line, &buf).?;
+        var saw_kw = false;
+        var saw_num = false;
+        for (segs) |sg| {
+            if (std.mem.eql(u8, textOf(line, sg), "true")) saw_kw = sg.class == .keyword;
+            if (std.mem.eql(u8, textOf(line, sg), "42")) saw_num = sg.class == .number;
+        }
+        try std.testing.expect(saw_kw);
+        try std.testing.expect(saw_num);
+    }
+    {
+        const line = "enabled: true # flag";
+        const segs = tokenize(.yaml, line, &buf).?;
+        try std.testing.expectEqual(Class.comment, segs[segs.len - 1].class);
+    }
+    {
+        const line = "debug = false # toml";
+        const segs = tokenize(.toml, line, &buf).?;
+        try std.testing.expectEqual(Class.comment, segs[segs.len - 1].class);
+    }
 }

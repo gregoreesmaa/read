@@ -60,6 +60,16 @@ pub fn fenceHash(renderer: Renderer, source: []const u8) u64 {
     return h;
 }
 
+pub fn fenceHashThemed(renderer: Renderer, source: []const u8, dark: bool) u64 {
+    if (comptime core_options.plugin_stub) return 0;
+    var h: u64 = fenceHash(renderer, source);
+    h ^= 0x00;
+    h *%= 0x100000001b3;
+    h ^= @intFromBool(dark);
+    h *%= 0x100000001b3;
+    return h;
+}
+
 fn rendererName(r: Renderer) []const u8 {
     const names = [_][]const u8{ "mermaid", "d2", "graphviz", "plantuml" };
     return names[@intFromEnum(r)];
@@ -312,4 +322,21 @@ test "plugin: plantuml info tokens map + cache path shape" {
     var expect_buf: [128]u8 = undefined;
     const expect = try std.fmt.bufPrint(&expect_buf, "/tmp/C/read/plugins/plantuml/{x:0>16}.png", .{h});
     try std.testing.expectEqualStrings(expect, p);
+}
+
+test "plugin: fenceHashThemed distinguishes dark vs light and unthemed" {
+    if (comptime core_options.plugin_stub) return;
+    const src = "flowchart TD\n    A-->B\n";
+    const h_base = fenceHash(.mermaid, src);
+    const h_dark = fenceHashThemed(.mermaid, src, true);
+    const h_light = fenceHashThemed(.mermaid, src, false);
+    try std.testing.expect(h_dark != h_light);
+    try std.testing.expect(h_dark != h_base);
+    try std.testing.expect(h_light != h_base);
+    // Deterministic across repeated calls
+    try std.testing.expectEqual(h_dark, fenceHashThemed(.mermaid, src, true));
+    try std.testing.expectEqual(h_light, fenceHashThemed(.mermaid, src, false));
+    // Renderer and source sensitivity preserved
+    try std.testing.expect(fenceHashThemed(.d2, src, true) != h_dark);
+    try std.testing.expect(fenceHashThemed(.mermaid, "flowchart LR\n    A-->B\n", true) != h_dark);
 }

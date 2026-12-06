@@ -106,6 +106,10 @@ pub fn islandAt(line: []const u8, i: usize) ?Island {
             // Display: next `$$` on this line closes (single-line v1).
             var j = i + 2;
             while (j + 1 < line.len) {
+                if (line[j] == '\\' and j + 1 < line.len) {
+                    j += 2;
+                    continue;
+                }
                 if (line[j] == '$' and line[j + 1] == '$') {
                     if (hasNonSpace(line[i + 2 .. j])) {
                         return .{
@@ -134,6 +138,10 @@ pub fn islandAt(line: []const u8, i: usize) ?Island {
             (i > 0 and line[i - 1] == '\\')) return null;
         var j = i + 1;
         while (j < line.len) {
+            if (line[j] == '\\' and j + 1 < line.len) {
+                j += 2;
+                continue;
+            }
             if (line[j] == '$') {
                 // A `$$` pair never half-closes inline math; skip both.
                 if (j + 1 < line.len and line[j + 1] == '$') {
@@ -157,10 +165,6 @@ pub fn islandAt(line: []const u8, i: usize) ?Island {
                     .close_end = j + 1,
                 };
             }
-            // Newlines never appear in a line slice; backslash escapes do
-            // not suppress closers inside math (future KaTeX-parity work:
-            // findEndOfMath skips `\` + next) — only the guards above
-            // reject (D1/D2/D4).
             j += 1;
         }
         return null;
@@ -264,12 +268,12 @@ pub fn displayBlockCloser(line: []const u8) ?usize {
 }
 
 /// A multiline display block opening at scan line `open_idx`: the opener
-/// line plus following lines through the first closer line. Middle and
-/// closer lines must be plain paragraph text (blank lines, fences, setext
-/// underlines, and headings never belong to a block); every joint must be
-/// one document newline (`\n`, tolerating `\r\n`) so the TeX below borrows
-/// the document bytes zero-copy. Returns the closer index, or null when
-/// the block never closes (stays literal text).
+/// line plus following lines through the first closer line. Middle lines
+/// may be plain paragraph text or blank lines (fences, setext underlines,
+/// and headings never belong to a block); every joint must be one document
+/// newline (`\n`, tolerating `\r\n`) so the TeX below borrows the document
+/// bytes zero-copy. Returns the closer index, or null when the block never
+/// closes (stays literal text).
 pub fn displayBlockClose(doc: []const u8, lines: []const simd.Line, open_idx: usize) ?usize {
     if (open_idx >= lines.len) return null;
     if (lines[open_idx].block_type != .paragraph) return null;
@@ -277,7 +281,7 @@ pub fn displayBlockClose(doc: []const u8, lines: []const simd.Line, open_idx: us
     if (displayBlockOpener(open_raw) == null) return null;
     var j = open_idx + 1;
     while (j < lines.len) : (j += 1) {
-        if (lines[j].block_type != .paragraph) return null;
+        if (lines[j].block_type != .paragraph and lines[j].block_type != .blank) return null;
         // Contiguity: the joint is exactly the newline the scan split on.
         const prev = lines[j - 1];
         const joint = lines[j].offset - (prev.offset + prev.len);
@@ -329,7 +333,7 @@ pub fn displayBlock(doc: []const u8, lines: []const simd.Line, open_idx: usize) 
     const after_open = displayBlockOpener(open_raw) orelse return null;
     var j = open_idx + 1;
     while (j < lines.len) : (j += 1) {
-        if (lines[j].block_type != .paragraph) return null;
+        if (lines[j].block_type != .paragraph and lines[j].block_type != .blank) return null;
         // Contiguity: the joint is exactly the newline the scan split on.
         const prev = lines[j - 1];
         const joint = lines[j].offset - (prev.offset + prev.len);
@@ -436,6 +440,14 @@ test "math: guard vectors (issue #379, zatex delimiter_vectors.json guards:true)
     n = collectIslands("see \\(a\\) plus $b$ end", &buf);
     try std.testing.expectEqual(@as(usize, 1), n);
     try std.testing.expectEqualStrings("b", "see \\(a\\) plus $b$ end"[buf[0].content_start..buf[0].content_end]);
+    // Escaped `\$` inside `$...$` does not prematurely close the island;
+    // `\\` skips both backslashes so `$\\$` still closes.
+    n = collectIslands("price $\\text{\\$5}$ ok", &buf);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqualStrings("\\text{\\$5}", "price $\\text{\\$5}$ ok"[buf[0].content_start..buf[0].content_end]);
+    n = collectIslands("$\\\\$ end", &buf);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqualStrings("\\\\", "$\\\\$ end"[buf[0].content_start..buf[0].content_end]);
 }
 
 test "math: fence tokens and display lines" {
@@ -521,12 +533,23 @@ test "math: multiline display block scan borrows document bytes (issue #373)" {
     var fence2: simd.FenceState = .{};
     const n2 = simd.scanLines(doc2, &lines2, &fence2);
     try std.testing.expect(displayBlockClose(doc2, lines2[0..n2], 0) == null);
-    // Blank line inside aborts the block (stays literal).
+    // Blank lines inside multiline display blocks are allowed.
     const doc3 = "$$\nbody\n\n$$\n";
     var lines3: [8]simd.Line = undefined;
     var fence3: simd.FenceState = .{};
     const n3 = simd.scanLines(doc3, &lines3, &fence3);
-    try std.testing.expect(displayBlockClose(doc3, lines3[0..n3], 0) == null);
+    const c3 = displayBlockClose(doc3, lines3[0..n3], 0).?;
+    try std.testing.expectEqual(@as(usize, 3), c3);
+    try std.testing.expectEqualStrings("\nbody\n\n", displayBlockTex(doc3, lines3[0..n3], 0, c3).?);
+    const blk3 = displayBlock(doc3, lines3[0..n3], 0).?;
+    try std.testing.expectEqual(@as(usize, 3), blk3.close_idx);
+    try std.testing.expectEqualStrings("\nbody\n\n", blk3.tex);
+    // Heading inside still aborts the block.
+    const doc3b = "$$\nbody\n# heading\n$$\n";
+    var lines3b: [8]simd.Line = undefined;
+    var fence3b: simd.FenceState = .{};
+    const n3b = simd.scanLines(doc3b, &lines3b, &fence3b);
+    try std.testing.expect(displayBlockClose(doc3b, lines3b[0..n3b], 0) == null);
     // Blank-content block borrows nothing.
     const doc4 = "$$\n$$\n";
     var lines4: [8]simd.Line = undefined;

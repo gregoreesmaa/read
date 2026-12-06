@@ -2261,3 +2261,296 @@ test "spec compliance: unmatched emphasis delimiters stay literal" {
     try std.testing.expect(hasRun(cmds[0..m], "**b"));
     try std.testing.expect(hasRun(cmds[0..m], "_c"));
 }
+
+fn hasTextContaining(cmds: []const layout.DrawCommand, needle: []const u8) bool {
+    for (cmds) |c| {
+        if (c.kind == .text_run and std.mem.indexOf(u8, c.text, needle) != null) return true;
+    }
+    return false;
+}
+
+fn countTextRuns(cmds: []const layout.DrawCommand) usize {
+    var count: usize = 0;
+    for (cmds) |c| {
+        if (c.kind == .text_run and c.text.len > 0) count += 1;
+    }
+    return count;
+}
+
+test "regression: downward and upward scroll sweeps never drop visible text" {
+    const doc =
+        \\# HeadingAlpha Overview
+        \\
+        \\ParagraphOneSentinel introduces **bold** prose with inline math $E = mc^2$ and UTF-8 Überschrift.
+        \\
+        \\- BulletAlpha item with *emphasis*
+        \\- BulletBeta item with Привет мир
+        \\1. OrderedGamma first entry
+        \\2. OrderedDelta second entry
+        \\
+        \\## HeadingBeta Data Table
+        \\
+        \\ParagraphTwoSentinel precedes a GFM table with inline math $\alpha + \beta = \gamma$ and CJK こんにちは世界.
+        \\
+        \\| ColumnHeader | MetricValue |
+        \\| --- | --- |
+        \\| TableCellSentinel | 42 |
+        \\| SecondRowCell | 99 |
+        \\
+        \\### HeadingGamma Code Example
+        \\
+        \\ParagraphThreeSentinel introduces a fenced code block below.
+        \\
+        \\```zig
+        \\const code_sentinel: usize = 12345;
+        \\pub fn computeValue(x: usize) usize { return x + code_sentinel; }
+        \\```
+        \\
+        \\## HeadingDelta Closing Section
+        \\
+        \\ParagraphFourSentinel wraps up the multi-paragraph document with café résumé and $x^2 + y^2 = z^2$.
+        \\
+        \\ParagraphFiveSentinel ensures enough vertical height for multiple scroll steps down and back up.
+        \\
+    ;
+
+    var lines: [64]simd.Line = undefined;
+    var fence: simd.FenceState = .{};
+    const n = simd.scanLines(doc, &lines, &fence);
+    try std.testing.expect(n > 20);
+
+    var st = FullStore{};
+    st.def_count = simd.scanRefDefs(doc, lines[0..n], &st.defs);
+
+    const vp_h: f32 = 300.0;
+    var checkpoints: [32]layout.Checkpoint = undefined;
+    var cp_count: usize = 0;
+    const base_cfg = layout.ViewportConfig{
+        .window_width = 900.0,
+        .window_height = vp_h,
+        .scroll_y = 0.0,
+        .content_max_width = 600.0,
+        .ref_defs = st.defs[0..st.def_count],
+        .entities = &st.entities,
+        .join_buf = &st.join,
+    };
+    const doc_h = layout.computeDocumentHeightEx(doc, lines[0..n], base_cfg, &checkpoints, &cp_count);
+    try std.testing.expect(doc_h > vp_h * 2.0);
+
+    const sentinels = [_][]const u8{
+        "HeadingAlpha",
+        "ParagraphOneSentinel",
+        "Überschrift",
+        "BulletAlpha",
+        "Привет",
+        "OrderedGamma",
+        "HeadingBeta",
+        "ParagraphTwoSentinel",
+        "こんにちは世界",
+        "TableCellSentinel",
+        "HeadingGamma",
+        "ParagraphThreeSentinel",
+        "code_sentinel",
+        "HeadingDelta",
+        "ParagraphFourSentinel",
+        "ParagraphFiveSentinel",
+    };
+    var seen_down = [_]bool{false} ** sentinels.len;
+    var seen_up = [_]bool{false} ** sentinels.len;
+
+    const max_scroll = @max(0.0, doc_h - vp_h);
+    const num_steps: usize = 12;
+    var down_text_counts: [num_steps + 1]usize = undefined;
+
+    // Downward scroll sweep: 0 -> max_scroll
+    var step: usize = 0;
+    while (step <= num_steps) : (step += 1) {
+        const sy = max_scroll * (@as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(num_steps)));
+        st.entities.reset();
+        var cfg = base_cfg;
+        cfg.scroll_y = sy;
+        cfg.checkpoints = checkpoints[0..cp_count];
+        var cmds: [512]layout.DrawCommand = undefined;
+        const m = layout.layoutViewport(doc, lines[0..n], cfg, &cmds);
+        const text_runs = countTextRuns(cmds[0..m]);
+        try std.testing.expect(text_runs > 0);
+        down_text_counts[step] = text_runs;
+
+        for (sentinels, 0..) |needle, idx| {
+            if (hasTextContaining(cmds[0..m], needle)) seen_down[idx] = true;
+        }
+    }
+
+    // Upward scroll sweep: max_scroll -> 0
+    step = num_steps + 1;
+    while (step > 0) {
+        step -= 1;
+        const sy = max_scroll * (@as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(num_steps)));
+        st.entities.reset();
+        var cfg = base_cfg;
+        cfg.scroll_y = sy;
+        cfg.checkpoints = checkpoints[0..cp_count];
+        var cmds: [512]layout.DrawCommand = undefined;
+        const m = layout.layoutViewport(doc, lines[0..n], cfg, &cmds);
+        const text_runs = countTextRuns(cmds[0..m]);
+        try std.testing.expect(text_runs > 0);
+        // Identical scroll position must emit the exact same number of text runs
+        // regardless of whether we arrived scrolling downward or upward.
+        try std.testing.expectEqual(down_text_counts[step], text_runs);
+
+        for (sentinels, 0..) |needle, idx| {
+            if (hasTextContaining(cmds[0..m], needle)) seen_up[idx] = true;
+        }
+    }
+
+    for (sentinels, 0..) |_, idx| {
+        try std.testing.expect(seen_down[idx]);
+        try std.testing.expect(seen_up[idx]);
+    }
+}
+
+test "regression: horizontal scroll shifts code block and table text by -scroll_x without dropping text" {
+    const scroll_steps = [_]f32{ 0.0, 120.0, 300.0, 0.0 };
+
+    // 1. Wide fenced code block
+    {
+        const code_doc =
+            \\```
+            \\alpha_0000000000_beta_1111111111_gamma_2222222222_delta_3333333333_epsilon_4444444444_zeta_5555555555_eta_6666666666_theta_7777777777_iota_8888888888_kappa_9999999999
+            \\second_wide_line_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+            \\```
+            \\
+        ;
+        var lines: [8]simd.Line = undefined;
+        const n = scanDoc(code_doc, &lines);
+
+        const base_cfg = layout.ViewportConfig{
+            .window_width = 800.0,
+            .window_height = 600.0,
+            .scroll_y = 0.0,
+            .content_max_width = 600.0,
+        };
+        var base_cmds: [256]layout.DrawCommand = undefined;
+        const base_m = layout.layoutViewport(code_doc, lines[0..n], base_cfg, &base_cmds);
+
+        var block_id: ?usize = null;
+        var max_scroll_x: f32 = 0.0;
+        var base_x: [32]f32 = undefined;
+        var base_text: [32][]const u8 = undefined;
+        var base_runs: usize = 0;
+        var in_clip = false;
+        for (base_cmds[0..base_m]) |c| {
+            if (c.kind == .register_scrollable_block) {
+                block_id = @intCast(c.scrollable_id);
+                max_scroll_x = c.max_scroll_x;
+            } else if (c.kind == .begin_clip) {
+                in_clip = true;
+            } else if (c.kind == .end_clip) {
+                in_clip = false;
+            } else if (in_clip and c.kind == .text_run and c.text.len > 0) {
+                try std.testing.expect(base_runs < base_x.len);
+                base_x[base_runs] = c.rect.x;
+                base_text[base_runs] = c.text;
+                base_runs += 1;
+            }
+        }
+        try std.testing.expect(block_id != null);
+        try std.testing.expect(max_scroll_x >= 300.0);
+        try std.testing.expect(base_runs >= 2);
+
+        const bid = block_id.?;
+        for (scroll_steps) |sx| {
+            var cfg = base_cfg;
+            cfg.block_scroll_x[bid] = sx;
+            var cmds: [256]layout.DrawCommand = undefined;
+            const m = layout.layoutViewport(code_doc, lines[0..n], cfg, &cmds);
+
+            var run_idx: usize = 0;
+            in_clip = false;
+            for (cmds[0..m]) |c| {
+                if (c.kind == .begin_clip) {
+                    in_clip = true;
+                } else if (c.kind == .end_clip) {
+                    in_clip = false;
+                } else if (in_clip and c.kind == .text_run and c.text.len > 0) {
+                    try std.testing.expect(run_idx < base_runs);
+                    try std.testing.expectEqualStrings(base_text[run_idx], c.text);
+                    try std.testing.expectApproxEqAbs(base_x[run_idx] - sx, c.rect.x, 0.05);
+                    run_idx += 1;
+                }
+            }
+            try std.testing.expectEqual(base_runs, run_idx);
+        }
+    }
+
+    // 2. Wide GFM table
+    {
+        const table_doc =
+            \\| WideColumnOneHeader | WideColumnTwoHeader | WideColumnThreeHeader | WideColumnFourHeader | WideColumnFiveHeader | WideColumnSixHeader |
+            \\| --- | --- | --- | --- | --- | --- |
+            \\| CellAlphaValue0001 | CellBetaValue00002 | CellGammaValue0003 | CellDeltaValue0004 | CellEpsilonValue05 | CellZetaValue00006 |
+            \\| RowTwoAlpha0000001 | RowTwoBeta00000002 | RowTwoGamma0000003 | RowTwoDelta0000004 | RowTwoEpsilon00005 | RowTwoZeta00000006 |
+            \\
+        ;
+        var lines: [8]simd.Line = undefined;
+        const n = scanDoc(table_doc, &lines);
+
+        const base_cfg = layout.ViewportConfig{
+            .window_width = 800.0,
+            .window_height = 600.0,
+            .scroll_y = 0.0,
+            .content_max_width = 600.0,
+        };
+        var base_cmds: [256]layout.DrawCommand = undefined;
+        const base_m = layout.layoutViewport(table_doc, lines[0..n], base_cfg, &base_cmds);
+
+        var block_id: ?usize = null;
+        var max_scroll_x: f32 = 0.0;
+        var base_x: [64]f32 = undefined;
+        var base_text: [64][]const u8 = undefined;
+        var base_runs: usize = 0;
+        var in_clip = false;
+        for (base_cmds[0..base_m]) |c| {
+            if (c.kind == .register_scrollable_block) {
+                block_id = @intCast(c.scrollable_id);
+                max_scroll_x = c.max_scroll_x;
+            } else if (c.kind == .begin_clip) {
+                in_clip = true;
+            } else if (c.kind == .end_clip) {
+                in_clip = false;
+            } else if (in_clip and c.kind == .text_run and c.text.len > 0) {
+                try std.testing.expect(base_runs < base_x.len);
+                base_x[base_runs] = c.rect.x;
+                base_text[base_runs] = c.text;
+                base_runs += 1;
+            }
+        }
+        try std.testing.expect(block_id != null);
+        try std.testing.expect(max_scroll_x >= 300.0);
+        try std.testing.expect(base_runs >= 18);
+
+        const bid = block_id.?;
+        for (scroll_steps) |sx| {
+            var cfg = base_cfg;
+            cfg.block_scroll_x[bid] = sx;
+            var cmds: [256]layout.DrawCommand = undefined;
+            const m = layout.layoutViewport(table_doc, lines[0..n], cfg, &cmds);
+
+            var run_idx: usize = 0;
+            in_clip = false;
+            for (cmds[0..m]) |c| {
+                if (c.kind == .begin_clip) {
+                    in_clip = true;
+                } else if (c.kind == .end_clip) {
+                    in_clip = false;
+                } else if (in_clip and c.kind == .text_run and c.text.len > 0) {
+                    try std.testing.expect(run_idx < base_runs);
+                    try std.testing.expectEqualStrings(base_text[run_idx], c.text);
+                    try std.testing.expectApproxEqAbs(base_x[run_idx] - sx, c.rect.x, 0.05);
+                    run_idx += 1;
+                }
+            }
+            try std.testing.expectEqual(base_runs, run_idx);
+        }
+    }
+}

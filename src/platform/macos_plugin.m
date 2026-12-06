@@ -8,12 +8,13 @@
 #include <spawn.h> // posix_spawnp: no NSTask/threads/timers (audit-safe)
 #include <sys/wait.h> // waitpid/WNOHANG/WIFEXITED for the reap drain
 #include <sys/stat.h> // outfile validation (exists + nonzero + mtime)
-#include <time.h> // start stamp for the mtime check
+#include <time.h> // start stamp for the mtime check + CLOCK_MONOTONIC timeout
+#include <signal.h> // kill/SIGKILL for hung diagram children
 #include <unistd.h> // access/unlink
 #include <fcntl.h> // O_WRONLY for the quiet-spawn redirections
 #include <stdio.h> // snprintf/fprintf/stderr
-#include <string.h> // strcmp/strlen/strchr
-#include <crt_externs.h> // _NSGetEnviron: children inherit our environment
+#include <string.h> // strcmp/strncmp/strlen/strchr
+#include <crt_externs.h> // _NSGetEnviron: allowlist-scrubbed child environment
 #include <sys/types.h> // pid_t
 
 // Async plugin renderer launcher (issue #323, PR-1 Task 3; lives in this
@@ -32,10 +33,18 @@
 // Failures append to stderr; nothing here ever dialogs, crashes,
 // invalidates, or touches Viewport/cache state — arrival wiring is Task 5.
 #define PLUGIN_MAX_INFLIGHT 8
+#define PLUGIN_TIMEOUT_SEC 15
 static pid_t plugin_pid[PLUGIN_MAX_INFLIGHT] = { 0 };
 static time_t plugin_start[PLUGIN_MAX_INFLIGHT] = { 0 };
+static time_t plugin_mono_start[PLUGIN_MAX_INFLIGHT] = { 0 };
 static char plugin_src[PLUGIN_MAX_INFLIGHT][512];
 static char plugin_out[PLUGIN_MAX_INFLIGHT][512];
+
+static time_t plugin_mono_sec(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return ts.tv_sec;
+    return time(NULL);
+}
 
 // Per-job outcome history for Task 5: the reap frees the slot, so the
 // exit-status dimension would be unrecoverable from the drain count
@@ -75,13 +84,29 @@ int pluginOutcomeFor(const char* outfile) {
 
 // Quiet spawn: children inherit neither our stdout nor our stderr (both
 // to /dev/null), so renderer chatter can never pollute the reader's own
-// output streams (--dump-* purity). Returns the posix_spawnp status.
+// output streams (--dump-* purity), and receive only a minimal sanitized
+// environment (PATH, HOME, TMPDIR, READ_THEME) so parent secrets never
+// leak to diagram tools. Returns the posix_spawnp status.
 static int plugin_spawnq(const char* file, char* const argv[], pid_t* pid) {
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     for (int fd = 1; fd <= 2; fd++)
         posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_WRONLY, 0);
-    int rc = posix_spawnp(pid, file, &actions, NULL, argv, *_NSGetEnviron());
+    char* envp[5];
+    int nenv = 0;
+    char** env = *_NSGetEnviron();
+    if (env) {
+        for (char** p = env; *p && nenv < 4; p++) {
+            if (strncmp(*p, "PATH=", 5) == 0 ||
+                strncmp(*p, "HOME=", 5) == 0 ||
+                strncmp(*p, "TMPDIR=", 7) == 0 ||
+                strncmp(*p, "READ_THEME=", 11) == 0) {
+                envp[nenv++] = *p;
+            }
+        }
+    }
+    envp[nenv] = NULL;
+    int rc = posix_spawnp(pid, file, &actions, NULL, argv, envp);
     posix_spawn_file_actions_destroy(&actions);
     return rc;
 }
@@ -112,6 +137,7 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
     }
     plugin_pid[slot] = pid;
     plugin_start[slot] = start;
+    plugin_mono_start[slot] = plugin_mono_sec();
     plugin_copy512(plugin_src[slot], srcfile);
     plugin_copy512(plugin_out[slot], outfile);
     return 1;
@@ -126,11 +152,27 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
 // drained. Touches no Viewport/cache/UI state.
 int pollPluginCompletions(void) {
     int drained = 0;
+    time_t now_mono = plugin_mono_sec();
     for (int i = 0; i < PLUGIN_MAX_INFLIGHT; i++) {
         if (plugin_pid[i] <= 0) continue;
         int status = 0;
         pid_t pid = waitpid(plugin_pid[i], &status, WNOHANG);
-        if (pid <= 0) continue;
+        if (pid == 0) {
+            if (now_mono - plugin_mono_start[i] > PLUGIN_TIMEOUT_SEC) {
+                kill(plugin_pid[i], SIGKILL);
+                pid = waitpid(plugin_pid[i], &status, WNOHANG);
+                if (pid <= 0) continue;
+            } else {
+                continue;
+            }
+        } else if (pid < 0) {
+            fprintf(stderr, "read: plugin render lost pid=%d out=%s\n", (int)plugin_pid[i], plugin_out[i]);
+            plugin_hist_record(plugin_out[i], 0);
+            plugin_pid[i] = 0;
+            drained++;
+            unlink(plugin_src[i]);
+            continue;
+        }
         struct stat st;
         int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
             stat(plugin_out[i], &st) == 0 && st.st_size > 0 &&
