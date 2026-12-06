@@ -233,6 +233,87 @@ static void zatex_try_load(void) {
 static WCHAR zatex_face_name[64] = { 0 };
 static HFONT zatex_face_font = NULL;
 static int zatex_face_px = 0;
+static unsigned char *zatex_cmap_buf = NULL;
+static uint32_t zatex_cmap_f12_off = 0;
+static uint32_t zatex_cmap_f12_groups = 0;
+
+static uint16_t zatex_be16(const unsigned char *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t zatex_be32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+// Parse OpenType cmap format 12 from the selected HFONT so SMP math
+// codepoints (U+1D400..U+1D7FF etc., which GetGlyphIndicesW cannot map)
+// resolve directly to true glyph indices without extra DLLs.
+static void zatex_load_cmap_f12(HDC dc) {
+    const DWORD cmap_tag = (DWORD)'c' | ((DWORD)'m' << 8) | ((DWORD)'a' << 16) | ((DWORD)'p' << 24);
+    DWORD sz = GetFontData(dc, cmap_tag, 0, NULL, 0);
+    if (sz == GDI_ERROR || sz < 12 || sz > (8u * 1024u * 1024u)) return;
+    unsigned char *buf = (unsigned char *)malloc(sz);
+    if (!buf) return;
+    if (GetFontData(dc, cmap_tag, 0, buf, sz) != sz) {
+        free(buf);
+        return;
+    }
+    uint16_t ntabs = zatex_be16(buf + 2);
+    if (4u + (uint32_t)ntabs * 8u > sz) {
+        free(buf);
+        return;
+    }
+    uint32_t best_off = 0;
+    for (uint16_t i = 0; i < ntabs; i++) {
+        const unsigned char *rec = buf + 4 + (size_t)i * 8;
+        uint16_t pid = zatex_be16(rec);
+        uint16_t eid = zatex_be16(rec + 2);
+        uint32_t off = zatex_be32(rec + 4);
+        if (off + 16u > sz) continue;
+        if (zatex_be16(buf + off) != 12) continue;
+        if ((pid == 3 && eid == 10) || (pid == 0 && eid == 4)) {
+            best_off = off;
+            if (pid == 3 && eid == 10) break;
+        } else if (!best_off) {
+            best_off = off;
+        }
+    }
+    if (!best_off) {
+        free(buf);
+        return;
+    }
+    uint32_t ngroups = zatex_be32(buf + best_off + 12);
+    uint32_t groups_off = best_off + 16u;
+    if (ngroups == 0 || (uint64_t)groups_off + (uint64_t)ngroups * 12u > sz) {
+        free(buf);
+        return;
+    }
+    zatex_cmap_buf = buf;
+    zatex_cmap_f12_off = groups_off;
+    zatex_cmap_f12_groups = ngroups;
+}
+
+static uint16_t zatex_cmap_f12_lookup(uint32_t cp) {
+    if (!zatex_cmap_buf || zatex_cmap_f12_groups == 0) return 0;
+    const unsigned char *base = zatex_cmap_buf + zatex_cmap_f12_off;
+    uint32_t lo = 0, hi = zatex_cmap_f12_groups;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const unsigned char *g = base + (size_t)mid * 12;
+        uint32_t start = zatex_be32(g);
+        uint32_t end = zatex_be32(g + 4);
+        if (cp < start) {
+            hi = mid;
+        } else if (cp > end) {
+            lo = mid + 1;
+        } else {
+            uint32_t gid = zatex_be32(g + 8) + (cp - start);
+            return gid <= 0xFFFF ? (uint16_t)gid : 0;
+        }
+    }
+    return 0;
+}
 
 // Measurement DC: process-lifetime screen DC (same class as the cached
 // HFONT below — GDI objects held once, never churned per glyph).
@@ -242,9 +323,11 @@ static HDC zatex_measure_dc(void) {
     return dc;
 }
 
-// Resolve the math face once: first family covering the U+2215 probe
-// wins; the resolved name is cached so glyph ids, advances, and draw
-// pixels can never disagree.
+// Resolve the math face once: first installed family (verified via
+// GetTextFaceW so GDI font substitution cannot pass off Arial as a math
+// font) covering the U+2215 probe wins; the resolved name and its
+// format-12 cmap are cached so glyph ids, advances, and draw pixels can
+// never disagree.
 static int zatex_ensure_face(void) {
     if (zatex_face_name[0]) return 1;
     static const WCHAR *cands[] = { L"STIX Two Math", L"Cambria Math" };
@@ -257,15 +340,18 @@ static int zatex_ensure_face(void) {
                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, cands[k]);
         if (!f) continue;
         HFONT old = (HFONT)SelectObject(dc, f);
+        WCHAR actual[64] = { 0 };
+        int face_ok = GetTextFaceW(dc, 64, actual) > 0 && _wcsicmp(actual, cands[k]) == 0;
         WCHAR probe = (WCHAR)0x2215;
         WORD gi = 0;
-        DWORD ng = GetGlyphIndicesW(dc, &probe, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS);
-        SelectObject(dc, old);
-        DeleteObject(f);
-        if (ng == 1 && gi != 0xFFFF) {
+        DWORD ng = face_ok ? GetGlyphIndicesW(dc, &probe, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS) : 0;
+        if (face_ok && ng == 1 && gi != 0xFFFF) {
             wcsncpy_s(zatex_face_name, 64, cands[k], _TRUNCATE);
+            zatex_load_cmap_f12(dc);
             found = 1;
         }
+        SelectObject(dc, old);
+        DeleteObject(f);
     }
     return found;
 }
@@ -288,27 +374,19 @@ static uint16_t zatex_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
     (void)ctx;
     (void)font;
     if (!zatex_ensure_face()) return 0;
-    if (cp > 0xFFFF) return 0; // astral math coverage arrives via the surrogate path below
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    if (zatex_cmap_f12_groups > 0) return zatex_cmap_f12_lookup(cp);
+    if (cp > 0xFFFF) return 0;
     HFONT f = zatex_font_at(ZATEX_FONT_PX);
     if (!f) return 0;
     HDC dc = zatex_measure_dc();
     if (!dc) return 0;
     HFONT old = (HFONT)SelectObject(dc, f);
     uint16_t id = 0;
-    if (cp < 0xD800 || (cp > 0xDFFF && cp <= 0xFFFF)) {
-        WCHAR w = (WCHAR)cp;
-        WORD gi = 0;
-        if (GetGlyphIndicesW(dc, &w, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS) == 1 && gi != 0xFFFF)
-            id = gi;
-    } else {
-        // Surrogate pair: encode astral cp as UTF-16 and map both units.
-        uint32_t v = cp - 0x10000;
-        WCHAR w[2] = { (WCHAR)(0xD800 + (v >> 10)), (WCHAR)(0xDC00 + (v & 0x3FF)) };
-        WORD gi[2] = { 0, 0 };
-        if (GetGlyphIndicesW(dc, w, 2, gi, GGI_MARK_NONEXISTING_GLYPHS) == 2 &&
-            gi[0] != 0xFFFF && gi[0] == gi[1])
-            id = gi[0];
-    }
+    WCHAR w = (WCHAR)cp;
+    WORD gi = 0;
+    if (GetGlyphIndicesW(dc, &w, 1, &gi, GGI_MARK_NONEXISTING_GLYPHS) == 1 && gi != 0xFFFF)
+        id = gi;
     SelectObject(dc, old);
     return id;
 }
@@ -629,18 +707,17 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
     RECT full = { 0, 0, pw, ph };
     HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
     FillRect(snap, &full, black);
-    // Snapshot origin: the formula's ink box maps to slice (0,0), so the
-    // blit re-adds the snapped destination origin (ox/oy fold the
-    // sub-device remainder, exactly like the macOS blit origin snap).
-    double ox = x * q, oy = y_top * q;
-    int ix = (int)(ox + 0.5), iy = (int)(oy + 0.5);
+    // Snapshot origin: the formula's local ink box maps directly to slice
+    // (0,0), and zatex_blit_cached adds the snapped destination origin.
+    (void)x;
+    (void)y_top;
     double s2 = s * q;
     int prev_bk = SetBkMode(snap, TRANSPARENT);
     COLORREF prev_c = SetTextColor(snap, RGB(255, 255, 255));
     for (uint32_t i = 0; i < lo->nrules; i++) {
         const ZatexRule *rl = &zatex_rules[i];
-        int rx = (int)(rl->x * s2 + 0.5) - ix;
-        int ry = (int)(rl->y * s2 + 0.5) - iy;
+        int rx = (int)(rl->x * s2 + 0.5);
+        int ry = (int)(rl->y * s2 + 0.5);
         int rw = (int)(rl->w * s2 + 0.5), rh = (int)(rl->h * s2 + 0.5);
         if (rh <= 0) rh = 1;
         RECT rc = { rx, ry, rx + rw, ry + rh };
@@ -662,7 +739,7 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
         if (xs != 1.0) {
             gm = SetGraphicsMode(snap, GM_ADVANCED);
             if (gm) {
-                double bx = (double)rn->x * s2 - ix;
+                double bx = (double)rn->x * s2;
                 XFORM xf;
                 xf.eM11 = (FLOAT)xs; xf.eM12 = 0.0f;
                 xf.eM21 = 0.0f; xf.eM22 = 1.0f;
@@ -672,8 +749,8 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
             }
         }
         {
-            double bx = (double)rn->x * s2 - ix;
-            double by = ((double)rn->baseline_y * s2 - iy);
+            double bx = (double)rn->x * s2;
+            double by = (double)rn->baseline_y * s2;
             // Same baseline anchor as the direct path below: the fresh
             // snapshot DC also defaults to TA_TOP|TA_LEFT, so the run
             // baseline must shift up by the run font's own tmAscent to
@@ -708,15 +785,21 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
     // DIB is BGRA white-on-black: keep the red channel as coverage
     // (gray antialiasing reads equal; ClearType fringes read per
     // channel — red pins the same channel the blit consumes).
-    for (size_t i = 0; i < (size_t)pw * ph; i++) slice[i] = bits[i * 4 + 2];
+    for (size_t i = 0; i < (size_t)pw * ph; i++) {
+        unsigned char cov = bits[i * 4 + 2];
+        slice[i * 4 + 0] = cov;
+        slice[i * 4 + 1] = cov;
+        slice[i * 4 + 2] = cov;
+        slice[i * 4 + 3] = cov;
+    }
     DeleteObject(bmp);
     DeleteDC(snap);
     if (e->px) free(e->px);
     e->px = slice;
     e->w = pw;
     e->h = ph;
-    e->ox = ix - (int)(ox + 0.5);
-    e->oy = iy - (int)(oy + 0.5);
+    e->ox = 0;
+    e->oy = 0;
     return 1;
 }
 #endif

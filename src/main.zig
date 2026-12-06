@@ -2556,6 +2556,19 @@ fn onDraw(w: c_int, h: c_int) callconv(.c) void {
                     url_ptr,
                     url_len,
                 );
+                if (cmd.style.strikethrough and cmd.rect.w > 0) {
+                    const sy = cmd.rect.y + cmd.font_size * 0.56;
+                    bridge.platform_draw_rect(
+                        cmd.rect.x,
+                        sy,
+                        cmd.rect.w,
+                        1.0,
+                        run_color.r,
+                        run_color.g,
+                        run_color.b,
+                        run_color.a,
+                    );
+                }
             },
             .image => {
                 if (!dmg.keeps(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h)) continue;
@@ -3256,7 +3269,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             cliWriteStderr("Failed to open file: ");
             cliWriteStderr(path);
             cliWriteStderr("\n");
-            return;
+            std.c.exit(1);
         };
         g_app.mapped_file = mapped;
         g_app.bytes = mapped.bytes;

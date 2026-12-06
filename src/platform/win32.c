@@ -398,7 +398,7 @@ static const WCHAR* face_for_style(int is_bold, int is_italic, int is_mono, int 
         if (is_bold) return L"JetBrains Mono";
         return L"JetBrains Mono";
     }
-    if (is_heading) return L"Space Grotesk Light";
+    if (is_heading) return L"Space Grotesk";
     if (is_bold && is_italic) return L"IBM Plex Serif";
     if (is_bold) return L"IBM Plex Serif";
     if (is_italic) return L"IBM Plex Serif";
@@ -472,7 +472,7 @@ static HFONT font_for_run_ex(float font_size, int is_bold, int is_italic, int is
     if (g_font_cache && c_size == font_size && c_b == is_bold && c_i == is_italic &&
         c_m == is_mono && c_h == is_heading && c_d == bidi) return g_font_cache;
     if (g_font_cache) { DeleteObject(g_font_cache); g_font_cache = NULL; }
-    int px = (int)(font_size + 0.5f);
+    int px = (int)floorf(font_size);
     if (px < 1) px = 1;
     const WCHAR* faces[2] = { bidi ? face_bidi(is_mono) : face_for_style(is_bold, is_italic, is_mono, is_heading),
                               face_fallback(is_mono, is_heading) };
@@ -513,6 +513,7 @@ static unsigned long long g_shape_hits = 0, g_shape_misses = 0, g_atlas_flushes 
 // record slot matches layout; draw applies the same tracking with
 // SetTextCharacterExtra (both restored to 0 after). Mono skips tracking,
 // same as layout. Zero-alloc: DC state + arithmetic only.
+static int heading_tracking_px(float font_size, int is_heading, int is_mono);
 static float measure_run_ex(HDC dc, const char* text, int len, float font_size,
                             int is_heading, int is_mono,
                             float* out_h, float* out_ascent) {
@@ -526,10 +527,14 @@ static float measure_run_ex(HDC dc, const char* text, int len, float font_size,
     if (out_h) *out_h = (float)(tm.tmAscent + tm.tmDescent);
     if (out_ascent) *out_ascent = (float)tm.tmAscent;
     // Trailing-space inclusion (records count the layout advance): GDI
-    // already includes trailing spaces in GetTextExtentPoint32W.
+    // already includes trailing spaces in GetTextExtentPoint32W. Match the
+    // exact integer tracking SetTextCharacterExtra applies at draw time
+    // (0 for bidi runs, where non-zero extra disables Uniscribe reordering).
+    int bidi = run_needs_bidi_face(text, len);
+    int extra = bidi ? 0 : heading_tracking_px(font_size, is_heading, is_mono);
     float w = (float)sz.cx;
-    if (is_heading && !is_mono && font_size > 0.0f && wn > 1)
-        w += (float)(wn - 1) * font_size * -0.015f;
+    if (extra != 0 && wn > 1)
+        w += (float)(wn - 1) * (float)extra;
     return w;
 }
 static float measure_run(HDC dc, const char* text, int len, float* out_h, float* out_ascent) {
@@ -783,16 +788,7 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
     WCHAR wtmp[768];
     int wn = utf8_to_wide(text, len, wtmp, 767);
     if (wn > 0) {
-        // Clip ink to the measured run slot (issue #401: GDI's drawn ink on
-        // URL runs bleeds ~2-4px past the measured width into the trailing
-        // run's slot, and the underline sized from rw rides along). Clamp
-        // with ExtTextOutW's lprc (ETO_CLIPPED), sized from the re-measure.
-        // Bridge signature stays untouched (clip-only fallback): the
-        // underline keeps the rw width, but the ink bleed is gone. The
-        // clip rect is in doc px (same space as the run origin); only the
-        // TEST_HOOKS bilevel path draws in device px, so it scales the
-        // rect by tscale below while the ship path uses it as-is.
-        RECT clip = { (int)x, (int)y, (int)ceilf(x + rw), (int)(y + rh) };
+        int bidi = run_needs_bidi_face(text, len);
         // Baseline-anchored placement (issue #401 threads 4176655377/
         // 4176657394): glyph true baselines land on the shared y+0.85em
         // line that the link-underline rule and the inline-code pill honor,
@@ -810,17 +806,28 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
         COLORREF prev_c = SetTextColor(g_draw_dc, RGB(r, g, b));
         // Heading tracking: layout assumes -0.015em (viewport.zig:455) but
         // GDI draws zero tracking. Set the inter-char extra so drawn ink
-        // lands inside the layout slot; restored to 0 below. Zero-alloc.
-        int prev_extra = SetTextCharacterExtra(g_draw_dc, heading_tracking_px(font_size, is_heading, is_mono));
+        // lands inside the layout slot; restored to 0 below. Skip for bidi
+        // runs because non-zero SetTextCharacterExtra disables Uniscribe
+        // complex-script/RTL reordering in ExtTextOutW. Zero-alloc.
+        int extra = bidi ? 0 : heading_tracking_px(font_size, is_heading, is_mono);
+        int prev_extra = SetTextCharacterExtra(g_draw_dc, extra);
         int ix = (int)floorf(x + 0.5f);
         int iy0 = iy - pascent;
+        // Clip ink to the measured run slot (issue #401) with 1px left /
+        // 2px right allowance for ClearType fringes & italic overhangs, and
+        // vertical bounds covering both y..y+rh and iy0..iy0+rh so tall
+        // ascenders/diacritics are never clipped.
+        int clip_top = iy0 < (int)floorf(y) ? iy0 : (int)floorf(y);
+        int clip_bot = iy0 + (int)ceilf(rh);
+        if ((int)ceilf(y + rh) > clip_bot) clip_bot = (int)ceilf(y + rh);
+        RECT clip = { (int)floorf(x) - 1, clip_top, (int)ceilf(x + rw) + 2, clip_bot };
+        UINT eto_flags = ETO_CLIPPED | (bidi ? ETO_RTLREADING : 0);
 #ifdef TEST_HOOKS
         if (q_bilevel) {
             // Bi-level text ignores alpha blends: draw solid only when
             // fully opaque (all crisp-test runs are). The bidi covering
             // face joins so RTL runs stay glyph-complete at 2x too.
             if (a == 255) {
-                int bidi = run_needs_bidi_face(text, len);
                 // Under forced scale the headless DIB is device px, not
                 // doc px: draw with a true 2x font at doubled device
                 // coords so the 2x->1x box downsample keeps razor edges.
@@ -850,30 +857,16 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
                     // Bilevel path draws in device px: scale the doc-px clip.
                     RECT dclip = { (int)(clip.left * tscale), (int)(clip.top * tscale),
                                    (int)ceilf(clip.right * tscale), (int)(clip.bottom * tscale) };
-                    ExtTextOutW(g_draw_dc, dix, diy - bascent, ETO_CLIPPED, &dclip, wtmp, wn, NULL);
+                    ExtTextOutW(g_draw_dc, dix, diy - bascent, eto_flags, &dclip, wtmp, wn, NULL);
                     SelectObject(g_draw_dc, bo);
                     DeleteObject(bf);
                 }
             }
         } else {
-            ExtTextOutW(g_draw_dc, ix, iy0, ETO_CLIPPED, &clip, wtmp, wn, NULL);
-            // Fallback synthetic bold for headings (issue #401 fixC): the
-            // bundled SpaceGrotesk.ttf is a variable font whose Light-300
-            // master GDI rasterizes when FW_BOLD selects the family (GDI has
-            // no variation API), so headings render ~35% thin. Until a
-            // static wght=700 instance ships, overstrike the run at +1px x:
-            // one extra GDI call per heading run only, stroke-only (kerning
-            // stays Light-wide by design — see face_for_style). Clipped to
-            // the same layout slot: the rightmost +1px column is cut at the
-            // slot edge, every interior stem still thickens.
-            if (is_heading) ExtTextOutW(g_draw_dc, ix + 1, iy0, ETO_CLIPPED, &clip, wtmp, wn, NULL);
+            ExtTextOutW(g_draw_dc, ix, iy0, eto_flags, &clip, wtmp, wn, NULL);
         }
 #else
-        ExtTextOutW(g_draw_dc, ix, iy0, ETO_CLIPPED, &clip, wtmp, wn, NULL);
-        // Same fallback overstrike as above (ship path): gated on
-        // is_heading, so the hot path pays one extra GDI call per heading
-        // run only; body/mono runs are untouched.
-        if (is_heading) ExtTextOutW(g_draw_dc, ix + 1, iy0, ETO_CLIPPED, &clip, wtmp, wn, NULL);
+        ExtTextOutW(g_draw_dc, ix, iy0, eto_flags, &clip, wtmp, wn, NULL);
 #endif
         SetBkMode(g_draw_dc, prev_bk);
         SetTextColor(g_draw_dc, prev_c);
@@ -1506,22 +1499,14 @@ static int decode_image_into(CachedImageRecord* rec, const char* path) {
     int ok = 0;
     if (GdipCreateFromHDC(mdc, &gr) == 0 && gr) {
         if (GdipDrawImageRectI(gr, img, 0, 0, (int)iw, (int)ih) == 0) ok = 1;
-        // Un-premultiply to straight alpha for our DIB blits below: GDI+
-        // wrote premultiplied BGRA; straighten so AlphaBlend is exact.
+        // bits was pre-filled opaque white (0xFF) so the composited DIB is
+        // fully opaque; stamp alpha = 255 on every pixel because GDI+ onto
+        // an HDC can leave p[3] == 0, which makes AlphaBlend(AC_SRC_ALPHA)
+        // draw 100% transparent. Also never un-premultiply: AC_SRC_ALPHA
+        // requires premultiplied BGRA (which opaque alpha=255 satisfies).
         unsigned char* px = (unsigned char*)bits;
         size_t np = (size_t)iw * ih;
-        for (size_t i = 0; i < np; i++) {
-            unsigned char* p = px + i * 4;
-            unsigned a = p[3];
-            if (a != 0 && a != 255) {
-                p[0] = (unsigned char)((p[0] * 255 + a / 2) / a);
-                p[1] = (unsigned char)((p[1] * 255 + a / 2) / a);
-                p[2] = (unsigned char)((p[2] * 255 + a / 2) / a);
-                if (p[0] > 255) p[0] = 255;
-                if (p[1] > 255) p[1] = 255;
-                if (p[2] > 255) p[2] = 255;
-            }
-        }
+        for (size_t i = 0; i < np; i++) px[i * 4 + 3] = 255;
         GdipDeleteGraphics(gr);
     }
     SelectObject(mdc, old);
@@ -1585,6 +1570,7 @@ void platform_get_image_size(const char* url, int url_len, float* out_w, float* 
 void platform_arm_images(void) {
     if (g_images_armed) return;
     g_images_armed = 1;
+    int decoded_any = 0;
     for (int i = 0; i < g_image_cache_count; i++) {
         CachedImageRecord* rec = &g_image_cache[i];
         if (!rec->loading || rec->failed || rec->bmp) continue;
@@ -1592,9 +1578,10 @@ void platform_arm_images(void) {
         if (!resolve_image_path(rec->url, (int)strlen(rec->url), resolved, (int)sizeof(resolved))) {
             rec->loading = 0; rec->failed = 1; continue;
         }
-        if (decode_image_into(rec, resolved)) rec->loading = 0;
+        if (decode_image_into(rec, resolved)) { rec->loading = 0; decoded_any = 1; }
         else { rec->loading = 0; rec->failed = 1; }
     }
+    if (decoded_any && g_callbacks.on_images_changed) g_callbacks.on_images_changed(0.0f);
 }
 static void draw_placeholder_alt(const char* alt, int alt_len, float x, float y, float w, float h) {
     if (!alt || alt_len <= 0 || w < 60.0f || h < 26.0f) return;
@@ -2965,7 +2952,7 @@ static size_t png_write_rgba(const unsigned char* px, int w, int h,
     *o++ = (unsigned char)(adler_s2 >> 8); *o++ = (unsigned char)adler_s2;
     *o++ = (unsigned char)(adler_s1 >> 8); *o++ = (unsigned char)adler_s1;
     png_u32be(idat_len_p, (unsigned int)(o - idat_start));
-    png_u32be(o, png_crc(idat_len_p + 4, (size_t)(o - idat_start))); o += 4;
+    png_u32be(o, png_crc(idat_len_p + 4, (size_t)(o - (idat_len_p + 4)))); o += 4;
     png_u32be(o, 0); o += 4;
     memcpy(o, "IEND", 4); o += 4;
     png_u32be(o, png_crc(o - 4, 4)); o += 4;
