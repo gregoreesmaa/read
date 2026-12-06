@@ -1853,17 +1853,23 @@ static void draw_pass_close(void) {
 }
 static void paint_window(HDC hdc, int w, int h) {
     if (!g_memdc || !g_dib_bits) return;
-    if (g_overshoot != 0.0f) {
-        // Rubber-band: shift the finished frame (strip shows the theme bg).
-        float s = g_dpi_scale;
-        int dy = (int)(g_overshoot * s);
-        HBRUSH bg = CreateSolidBrush(g_synced_theme_dark == 0 ? RGB(250, 250, 250) : RGB(18, 18, 18));
-        RECT full = { 0, 0, w, h };
-        FillRect(hdc, &full, bg);
-        DeleteObject(bg);
-        BitBlt(hdc, 0, dy > 0 ? dy : 0, w, h - abs(dy), g_memdc, 0, dy < 0 ? -dy : 0, SRCCOPY);
+    int dy = g_overshoot != 0.0f ? (int)(g_overshoot * g_dpi_scale) : 0;
+    if (dy != 0) {
+        // Rubber-band: blit the shifted frame and fill ONLY the uncovered
+        // strip (never clear the whole HWND DC — that causes full-screen
+        // flicker on every 8ms animation tick).
+        int ady = dy > 0 ? dy : -dy;
+        if (ady > h) ady = h;
+        if (ady < h) {
+            BitBlt(hdc, 0, dy > 0 ? dy : 0, w, h - ady,
+                   g_memdc, 0, dy < 0 ? ady : 0, SRCCOPY);
+        }
+        RECT strip = { 0, dy > 0 ? 0 : h - ady, w, dy > 0 ? ady : h };
+        SetDCBrushColor(hdc, g_synced_theme_dark == 0 ? RGB(250, 250, 250) : RGB(18, 18, 18));
+        FillRect(hdc, &strip, (HBRUSH)GetStockObject(DC_BRUSH));
         // Scrollbar filament over the shifted frame.
         if (g_max_scroll_y > 0.0f) {
+            float s = g_dpi_scale;
             float p = g_scroll_y / g_max_scroll_y;
             if (p < 0) p = 0; if (p > 1) p = 1;
             int thumb_h = (int)(SCROLLBAR_THUMB_H * s + 0.5f);
@@ -1871,9 +1877,8 @@ static void paint_window(HDC hdc, int w, int h) {
             int sb_pad = (int)(1.0f * s + 0.5f);
             int ty = (int)(p * (h - thumb_h));
             RECT sb = { w - sb_pad - sb_w, ty, w - sb_pad, ty + thumb_h };
-            HBRUSH sb2 = CreateSolidBrush(g_synced_theme_dark == 0 ? RGB(40, 120, 240) : RGB(90, 160, 255));
-            FillRect(hdc, &sb, sb2);
-            DeleteObject(sb2);
+            SetDCBrushColor(hdc, g_synced_theme_dark == 0 ? RGB(40, 120, 240) : RGB(90, 160, 255));
+            FillRect(hdc, &sb, (HBRUSH)GetStockObject(DC_BRUSH));
         }
         return;
     }
