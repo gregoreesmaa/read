@@ -856,16 +856,16 @@ static void draw_run_pixels(const char* text, int len, float x, float y, float f
     pen = pen_snap;
     // Decode UTF-8 codepoints; reverse RTL runs (Hebrew/Arabic) so
     // FreeType's left-to-right pen draws them in visual right-to-left order.
-    uint32_t cps[256];
+    uint32_t cps[1024];
     int idx = 0;
     while (idx < len) {
         int n = 0, is_rtl = 0;
-        while (idx < len && n < 256) {
+        while (idx < len && n < 1024) {
             uint32_t cp = utf8_next(text, len, &idx);
             if (cp == 0x200B || cp == 0x00AD) continue;
             if ((cp >= 0x0590u && cp <= 0x05FFu) ||
                 (cp >= 0x0600u && cp <= 0x06FFu) ||
-                (cp >= 0xFB50u && cp <= 0xFEFCu))
+                (cp >= 0xFB1Du && cp <= 0xFEFCu))
                 is_rtl = 1;
             cps[n++] = cp;
         }

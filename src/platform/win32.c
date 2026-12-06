@@ -2752,9 +2752,31 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ReleaseCapture();
         mouse_up_at((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), 1);
         return 0;
-    case WM_LBUTTONDBLCLK:
-        mouse_down_at((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), 2);
+    case WM_LBUTTONDBLCLK: {
+        float mx = (float)GET_X_LPARAM(lp);
+        float my = (float)GET_Y_LPARAM(lp);
+        float doc_y = my + g_scroll_y;
+        for (int q = 0; q < g_text_record_count; q++) {
+            QuadTextRecord* rec = &g_text_records[q];
+            if (mx >= rec->x && mx <= rec->x + rec->w &&
+                doc_y >= rec->doc_y && doc_y <= rec->doc_y + rec->h) {
+                float mid_y = rec->doc_y + rec->h * 0.5f;
+                float snap_off = scroll_block_offset(scroll_block_at_point(rec->x, my), NULL);
+                g_has_selection = 1;
+                g_select_all = 0;
+                g_selection_mode = 2;
+                g_sel_sx = rec->x + snap_off;
+                g_sel_sy = mid_y;
+                g_sel_ex = rec->x + rec->w + snap_off;
+                g_sel_ey = mid_y;
+                g_sel_ax = g_sel_sx;
+                g_sel_ay = g_sel_sy;
+                InvalidateRect(hwnd, NULL, FALSE);
+                break;
+            }
+        }
         return 0;
+    }
     case WM_MOUSEWHEEL: {
         short dz = GET_WHEEL_DELTA_WPARAM(wp);
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -2804,6 +2826,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (vk == 'F') { read_find_show(); return 0; }
             if (vk == 'O') { show_open_panel(); return 0; }
         }
+        if (!ctrl && (wp == VK_DOWN || wp == VK_UP)) {
+            if (g_callbacks.on_key) {
+                int hovered = hovered_block_now();
+                g_callbacks.on_key(wp == VK_DOWN ? 'j' : 'k', hovered);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
         if (wp == VK_F3) {
             int prev = (GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0;
             if (g_callbacks.on_find_next) g_callbacks.on_find_next(prev);
@@ -2817,10 +2847,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CHAR: {
         // Control characters from Ctrl+C (0x03) / Ctrl+A (0x01) / Ctrl+F (0x06)
-        // handle copy, select-all, and find even when WM_CHAR is posted directly.
-        if (wp == 3) { copy_selection_to_clipboard(); return 0; }
-        if (wp == 1) { select_all_document(); return 0; }
-        if (wp == 6) { read_find_show(); return 0; }
+        // handle copy, select-all, and find when WM_CHAR is posted synthetically,
+        // without double-firing physical Ctrl+key (already handled in WM_KEYDOWN).
+        if (wp == 3 || wp == 1 || wp == 6) {
+            if (!(GetKeyState(VK_CONTROL) & 0x8000)) {
+                if (wp == 3) copy_selection_to_clipboard();
+                else if (wp == 1) select_all_document();
+                else if (wp == 6) read_find_show();
+            }
+            return 0;
+        }
         if (wp == 0x1B && g_find_hwnd && IsWindowVisible(g_find_hwnd)) {
             read_find_close();
             return 0;

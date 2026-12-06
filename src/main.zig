@@ -2906,7 +2906,7 @@ fn spoolStdinToTemp(buf: *[std.fs.max_path_bytes:0]u8) ![:0]const u8 {
     const raw_tmpdir: []const u8 = if (comptime builtin.os.tag == .windows) blk: {
         var tmp_w: [std.fs.max_path_bytes]u16 = undefined;
         const wlen = GetTempPathW(@intCast(tmp_w.len), &tmp_w);
-        if (wlen > 0 and wlen <= tmp_w.len) {
+        if (wlen > 0 and wlen < tmp_w.len) {
             if (std.unicode.utf16LeToUtf8(&win_tmp_buf, tmp_w[0..wlen])) |ulen| {
                 break :blk win_tmp_buf[0..ulen];
             } else |_| {}

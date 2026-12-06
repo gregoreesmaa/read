@@ -270,7 +270,7 @@ static void zatex_load_cmap_f12(HDC dc) {
         uint16_t pid = zatex_be16(rec);
         uint16_t eid = zatex_be16(rec + 2);
         uint32_t off = zatex_be32(rec + 4);
-        if (off + 16u > sz) continue;
+        if ((uint64_t)off + 16u > sz) continue;
         if (zatex_be16(buf + off) != 12) continue;
         if ((pid == 3 && eid == 10) || (pid == 0 && eid == 4)) {
             best_off = off;
@@ -308,8 +308,8 @@ static uint16_t zatex_cmap_f12_lookup(uint32_t cp) {
         } else if (cp > end) {
             lo = mid + 1;
         } else {
-            uint32_t gid = zatex_be32(g + 8) + (cp - start);
-            return gid <= 0xFFFF ? (uint16_t)gid : 0;
+            uint64_t gid = (uint64_t)zatex_be32(g + 8) + (uint64_t)(cp - start);
+            return gid <= 0xFFFFu ? (uint16_t)gid : 0;
         }
     }
     return 0;
