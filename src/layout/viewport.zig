@@ -5619,7 +5619,7 @@ pub fn renderViewportCore(
                                 .rect = .{
                                     .x = fence_base - cur_scroll_x,
                                     .y = code_y,
-                                    .w = content_width,
+                                    .w = @max(content_width, @as(f32, @floatFromInt(c_bytes.len)) * mono_advance),
                                     .h = config.line_height * 0.88,
                                 },
                                 .color = theme.text,
@@ -5873,12 +5873,14 @@ pub fn renderViewportCore(
                     }
 
                     // Row divider line
-                    commands_out[cmd_count] = .{
-                        .kind = .line,
-                        .rect = .{ .x = content_x - cur_scroll_x, .y = row_y + row_h - 2.0, .w = @max(content_width, total_measured_w), .h = 1.0 },
-                        .color = theme.table_border,
-                    };
-                    cmd_count += 1;
+                    if (cmd_count < commands_out.len) {
+                        commands_out[cmd_count] = .{
+                            .kind = .line,
+                            .rect = .{ .x = content_x - cur_scroll_x, .y = row_y + row_h - 2.0, .w = @max(content_width, total_measured_w), .h = 1.0 },
+                            .color = theme.table_border,
+                        };
+                        cmd_count += 1;
+                    }
 
                     row_y += row_h;
                 }
@@ -8797,7 +8799,7 @@ pub const VirtualCache = struct {
             var est_y = self.win_top_y;
             while (back > 0 and est_y > lo_target and (old_start - back) < (MAX_WINDOW_LINES - self.win_len)) {
                 back -= 1;
-                est_y += estimateBlockHeight(lines[back], config, cw);
+                est_y = @max(0.0, est_y - estimateBlockHeight(lines[back], config, cw));
             }
             const s0 = snapWindowStart(bytes, lines, back);
             const m = old_start - s0;

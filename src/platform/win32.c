@@ -101,7 +101,15 @@ static HBITMAP g_dib = NULL;
 static unsigned char* g_dib_bits = NULL;
 static int g_dib_w = 0, g_dib_h = 0;
 static HDC g_draw_dc = NULL;        // non-NULL only inside a draw pass
-static HFONT g_font_cache = NULL;   // one-entry realized font cache
+#define FONT_CACHE_SLOTS 8
+typedef struct {
+    HFONT font;
+    int px;
+    unsigned char flags;
+} FontCacheEntry;
+static FontCacheEntry g_font_cache[FONT_CACHE_SLOTS];
+static int g_font_cache_next = 0;
+static HFONT g_copy_font = NULL;
 static int g_draw_clip_depth = 0;
 static float g_scroll_y = 0.0f;
 static float g_overshoot = 0.0f;
@@ -141,7 +149,7 @@ typedef struct {
     int len;
     char link_url[256];
 } QuadTextRecord;
-#define MAX_QUAD_RECORDS 16384
+#define MAX_QUAD_RECORDS 2048
 static QuadTextRecord g_text_records[MAX_QUAD_RECORDS];
 static int g_text_record_count = 0;
 
@@ -451,7 +459,7 @@ static int run_script_fallback(const char* text, int len) {
         // Greek since face_bidi covers both RTL and Greek.
         if ((cp >= 0x0590 && cp <= 0x08FF) ||
             (cp >= 0xFB1D && cp <= 0xFDFD) ||
-            (cp >= 0xFE70 && cp <= 0xFEFF)) return 1;
+            (cp >= 0xFE70 && cp <= 0xFEFC)) return 1;
         // Greek and Coptic (U+0370..U+03FF) + Greek Extended (U+1F00..U+1FFF):
         // LTR script, so never sets ETO_RTLREADING, but needs a system
         // fallback face (Georgia / Segoe UI / Consolas) to avoid tofu boxes.
@@ -471,38 +479,46 @@ static int run_needs_bidi_face(const char* text, int len) {
 static const WCHAR* face_bidi(int is_mono) {
     return is_mono ? L"Courier New" : L"Times New Roman";
 }
-// Realize (and cache) an HFONT for this run. One-entry cache — the
-// reader draws long runs of identical style, so hit rate is high; misses
-// just recreate (no leak: the old font is deleted). The fallback class
-// joins the key: Hebrew/Arabic runs select face_bidi (Times New Roman /
-// Courier New), Greek runs select face_fallback (Georgia / Segoe UI /
-// Consolas) because IBM Plex Serif lacks Greek glyphs, while keeping
+// Realize (and cache) an HFONT for this run. 8-slot ring cache avoids
+// CreateFontW/DeleteObject thrash on inline bold/italic/mono/heading switches.
+// The fallback class joins the key: Hebrew/Arabic runs select face_bidi
+// (Times New Roman / Courier New), Greek runs select face_fallback (Georgia /
+// Segoe UI / Consolas) because IBM Plex Serif lacks Greek glyphs, while keeping
 // ETO_RTLREADING strictly for Hebrew/Arabic.
 static HFONT font_for_run_ex(float font_size, int is_bold, int is_italic, int is_mono, int is_heading,
                              const char* text, int len) {
     register_app_fonts();
     int fallback = run_script_fallback(text, len);
-    static float c_size = -1; static int c_b = -1, c_i = -1, c_m = -1, c_h = -1, c_d = -1;
-    if (g_font_cache && c_size == font_size && c_b == is_bold && c_i == is_italic &&
-        c_m == is_mono && c_h == is_heading && c_d == fallback) return g_font_cache;
-    if (g_font_cache) { DeleteObject(g_font_cache); g_font_cache = NULL; }
     int px = (int)floorf(font_size + 0.5f);
     if (px < 1) px = 1;
+    unsigned char flags = (unsigned char)((is_bold ? 1 : 0) | (is_italic ? 2 : 0) |
+        (is_mono ? 4 : 0) | (is_heading ? 8 : 0) | ((fallback & 3) << 4));
+    for (int i = 0; i < FONT_CACHE_SLOTS; i++) {
+        if (g_font_cache[i].font && g_font_cache[i].px == px && g_font_cache[i].flags == flags)
+            return g_font_cache[i].font;
+    }
     const WCHAR* primary = (fallback == 1) ? face_bidi(is_mono)
         : (fallback == 2) ? face_fallback(is_mono, is_heading)
         : (is_mono && !g_mono_font_loaded) ? face_fallback(1, 0)
         : face_for_style(is_bold, is_italic, is_mono, is_heading);
     const WCHAR* faces[2] = { primary, face_fallback(is_mono, is_heading) };
     DWORD pitch_family = is_mono ? (FIXED_PITCH | FF_MODERN) : (DEFAULT_PITCH | FF_DONTCARE);
+    HFONT f = NULL;
     for (int k = 0; k < 2; k++) {
-        g_font_cache = CreateFontW(-px, 0, 0, 0, face_weight(is_bold, is_heading),
+        f = CreateFontW(-px, 0, 0, 0, face_weight(is_bold, is_heading),
             is_italic ? TRUE : FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             pitch_family, faces[k]);
-        if (g_font_cache) break;
+        if (f) break;
     }
-    c_size = font_size; c_b = is_bold; c_i = is_italic; c_m = is_mono; c_h = is_heading; c_d = fallback;
-    return g_font_cache;
+    if (!f) return NULL;
+    int slot = g_font_cache_next;
+    g_font_cache_next = (slot + 1) & (FONT_CACHE_SLOTS - 1);
+    if (g_font_cache[slot].font) DeleteObject(g_font_cache[slot].font);
+    g_font_cache[slot].font = f;
+    g_font_cache[slot].px = px;
+    g_font_cache[slot].flags = flags;
+    return f;
 }
 static HFONT font_for_run(float font_size, int is_bold, int is_italic, int is_mono, int is_heading) {
     return font_for_run_ex(font_size, is_bold, is_italic, is_mono, is_heading, NULL, 0);
@@ -654,12 +670,10 @@ static void fill_rgba(float x, float y, float w, float h,
                       unsigned char r, unsigned char gg, unsigned char b, unsigned char a) {
     if (!g_draw_dc || w <= 0.0f || h <= 0.0f) return;
     if (a == 255) {
-        COLORREF c = RGB(r, gg, b);
-        HBRUSH br = CreateSolidBrush(c);
+        SetDCBrushColor(g_draw_dc, RGB(r, gg, b));
         RECT rc = { (int)floorf(x), (int)floorf(y),
                     (int)ceilf(x + w), (int)ceilf(y + h) };
-        FillRect(g_draw_dc, &rc, br);
-        DeleteObject(br);
+        FillRect(g_draw_dc, &rc, (HBRUSH)GetStockObject(DC_BRUSH));
         return;
     }
     // Translucent src-over onto the DIB (all of ours are opaque dst).
@@ -1155,10 +1169,12 @@ static void paint_copy_button(void) {
         int ll = (int)strlen(label);
         WCHAR wl[16];
         int wn = utf8_to_wide(label, ll, wl, 16);
-        HFONT f = CreateFontW(-11, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        HFONT old = f ? (HFONT)SelectObject(g_draw_dc, f) : NULL;
+        if (!g_copy_font) {
+            g_copy_font = CreateFontW(-11, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        }
+        HFONT old = g_copy_font ? (HFONT)SelectObject(g_draw_dc, g_copy_font) : NULL;
         SIZE sz = { 0, 0 };
         if (wn > 0) GetTextExtentPoint32W(g_draw_dc, wl, wn, &sz);
         int pbk = SetBkMode(g_draw_dc, TRANSPARENT);
@@ -1171,7 +1187,6 @@ static void paint_copy_button(void) {
         SetBkMode(g_draw_dc, pbk);
         SetTextColor(g_draw_dc, pc);
         if (old) SelectObject(g_draw_dc, old);
-        if (f) DeleteObject(f);
     }
 }
 
@@ -2186,12 +2201,17 @@ static LRESULT CALLBACK find_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_COMMAND) {
         int id = LOWORD(wp), ev = HIWORD(wp);
         if (id == 201 && ev == EN_CHANGE) {
-            char q[256] = {0};
-            GetWindowTextA(g_find_edit, q, 255);
+            WCHAR wq[256];
+            int wn = GetWindowTextW(g_find_edit, wq, 255);
+            wq[wn > 0 ? wn : 0] = 0;
+            char q[512];
+            int n = (wn > 0) ? WideCharToMultiByte(CP_UTF8, 0, wq, wn, q, sizeof(q) - 1, NULL, NULL) : 0;
+            if (n < 0) n = 0;
+            q[n] = '\0';
             // Single-line field: truncate at newline (same as Zig).
-            for (int i = 0; q[i]; i++) if (q[i] == '\n' || q[i] == '\r') { q[i] = '\0'; break; }
+            for (int i = 0; i < n; i++) if (q[i] == '\n' || q[i] == '\r') { q[i] = '\0'; n = i; break; }
             g_find_had_query = 1;
-            if (g_callbacks.on_find_query) g_callbacks.on_find_query(q, (int)strlen(q));
+            if (g_callbacks.on_find_query) g_callbacks.on_find_query(q, n);
             return 0;
         }
     }
@@ -2884,6 +2904,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         if (g_watch_timer) { KillTimer(hwnd, WM_WATCH_TICK); g_watch_timer = 0; }
         if (g_smooth_timer) { KillTimer(hwnd, WM_READ_TICK); g_smooth_timer = 0; }
+        for (int i = 0; i < FONT_CACHE_SLOTS; i++) {
+            if (g_font_cache[i].font) { DeleteObject(g_font_cache[i].font); g_font_cache[i].font = NULL; }
+        }
+        if (g_copy_font) { DeleteObject(g_copy_font); g_copy_font = NULL; }
         PostQuitMessage(0);
         return 0;
     }

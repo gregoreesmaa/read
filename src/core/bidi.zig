@@ -35,7 +35,7 @@ fn strongOf(codepoint: u21) ?Strong {
     }
     // RTL presentation forms (visual-order legacy text still decodes here).
     if (codepoint >= 0xFB1D and codepoint <= 0xFDFD) return .r;
-    if (codepoint >= 0xFE70 and codepoint <= 0xFEFF) return .r;
+    if (codepoint >= 0xFE70 and codepoint <= 0xFEFC) return .r;
     // LTR: Latin/Greek/Cyrillic/Armenian blocks, Indic + Thai/Lao,
     // Georgian through NKo, CJK + Hangul + fullwidth forms.
     if (codepoint >= 0x00C0 and codepoint <= 0x058F) return .l;
