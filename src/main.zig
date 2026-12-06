@@ -1617,7 +1617,7 @@ var g_doc_dir_buf: [2048]u8 = undefined;
 var g_doc_dir: []const u8 = "";
 
 fn setDocDir(path: []const u8) void {
-    const dir = if (std.mem.lastIndexOfScalar(u8, path, '/')) |li| path[0..li] else "";
+    const dir = if (std.mem.lastIndexOfAny(u8, path, "/\\")) |li| path[0..li] else "";
     const take = @min(dir.len, g_doc_dir_buf.len);
     @memcpy(g_doc_dir_buf[0..take], dir[0..take]);
     g_doc_dir = g_doc_dir_buf[0..take];
@@ -1685,17 +1685,23 @@ pub fn splitLinkTarget(url: []const u8) struct { path: []const u8, frag: []const
     return .{ .path = rest, .frag = frag };
 }
 
+fn isAbsoluteDocPath(p: []const u8) bool {
+    if (p.len == 0) return false;
+    if (p[0] == '/' or p[0] == '\\') return true;
+    return p.len >= 3 and std.ascii.isAlphabetic(p[0]) and p[1] == ':' and (p[2] == '\\' or p[2] == '/');
+}
+
 /// Resolve a link path against the document directory (absolute paths pass
 /// through; the kernel resolves ./ and ../). Null on empty/overlong input.
 fn resolveDocPath(rel: []const u8, out: []u8) ?[]const u8 {
     if (rel.len == 0 or rel.len > out.len) return null;
-    if (rel[0] == '/' or g_doc_dir.len == 0) {
+    if (isAbsoluteDocPath(rel) or g_doc_dir.len == 0) {
         @memcpy(out[0..rel.len], rel);
         return out[0..rel.len];
     }
     if (g_doc_dir.len + 1 + rel.len > out.len) return null;
     @memcpy(out[0..g_doc_dir.len], g_doc_dir);
-    out[g_doc_dir.len] = '/';
+    out[g_doc_dir.len] = if (std.mem.indexOfScalar(u8, g_doc_dir, '\\') != null) '\\' else '/';
     @memcpy(out[g_doc_dir.len + 1 ..][0..rel.len], rel);
     return out[0 .. g_doc_dir.len + 1 + rel.len];
 }
@@ -1796,6 +1802,7 @@ fn openDocumentInPlace(link_path: []const u8, frag: []const u8) bool {
     // Swap only after the new mapping opens: a missing file keeps the
     // current document untouched.
     setDocDir(abs);
+    bridge.platform_set_document_dir(abs.ptr, @intCast(abs.len));
     activateMappedFile(mapped, true);
     if (frag.len > 0) {
         // `doc.md#sec`: land on the section (missing anchor stays on top).
@@ -2090,10 +2097,14 @@ fn onLink(url_ptr: [*]const u8, url_len: c_int) callconv(.c) void {
             // Relative `.md` links open in the same window, replacing the
             // document (history/back navigation is out of scope).
             const tgt = splitLinkTarget(url);
+            // Resolve BEFORE openDocumentInPlace, which mutates g_doc_dir to
+            // the newly opened file's directory (re-resolving afterwards would
+            // double-prefix nested relative paths like `sub/doc2.md`).
+            var abs_buf: [2048]u8 = undefined;
+            const resolved = resolveDocPath(tgt.path, &abs_buf);
             if (openDocumentInPlace(tgt.path, tgt.frag)) {
                 // Follow the new file for external-change reloads (#44).
-                var abs_buf: [2048]u8 = undefined;
-                if (resolveDocPath(tgt.path, &abs_buf)) |abs| {
+                if (resolved) |abs| {
                     setDocPath(abs);
                     watchCurrentDocument();
                 }
@@ -2891,21 +2902,39 @@ fn stdinPiped() bool {
 /// path (borrowed from `buf`). The name embeds our pid, so no live process
 /// shares it; stale files from crashed runs are unlinked before create.
 fn spoolStdinToTemp(buf: *[std.fs.max_path_bytes:0]u8) ![:0]const u8 {
-    const tmpdir = if (std.c.getenv("TMPDIR")) |z| std.mem.span(@as([*:0]const u8, z)) else "/tmp";
-    const stem = "/read-stdin-";
+    var win_tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const raw_tmpdir: []const u8 = if (comptime builtin.os.tag == .windows) blk: {
+        var tmp_w: [std.fs.max_path_bytes]u16 = undefined;
+        const wlen = GetTempPathW(@intCast(tmp_w.len), &tmp_w);
+        if (wlen > 0 and wlen <= tmp_w.len) {
+            if (std.unicode.utf16LeToUtf8(&win_tmp_buf, tmp_w[0..wlen])) |ulen| {
+                break :blk win_tmp_buf[0..ulen];
+            } else |_| {}
+        }
+        if (std.c.getenv("TEMP")) |z| break :blk std.mem.span(@as([*:0]const u8, z));
+        if (std.c.getenv("TMP")) |z| break :blk std.mem.span(@as([*:0]const u8, z));
+        break :blk ".";
+    } else if (std.c.getenv("TMPDIR")) |z|
+        std.mem.span(@as([*:0]const u8, z))
+    else
+        "/tmp";
+    var tmpdir = raw_tmpdir;
+    while (tmpdir.len > 1 and (tmpdir[tmpdir.len - 1] == '/' or tmpdir[tmpdir.len - 1] == '\\')) {
+        tmpdir = tmpdir[0 .. tmpdir.len - 1];
+    }
+    const stem = if (comptime builtin.os.tag == .windows) "\\read-stdin-" else "/read-stdin-";
     const suffix = ".md";
-    // 20 digits of pid + slack; fall back to /tmp when TMPDIR is absurd.
+    const fallback_dir = if (comptime builtin.os.tag == .windows) "." else "/tmp";
+    // 20 digits of pid + slack; fall back when tmpdir is empty or absurdly long.
     const need = tmpdir.len + stem.len + 20 + suffix.len;
-    const dir: []const u8 = if (need <= buf.len) tmpdir else "/tmp";
+    const dir: []const u8 = if (tmpdir.len > 0 and need <= buf.len) tmpdir else fallback_dir;
     var len: usize = 0;
     @memcpy(buf[len..][0..dir.len], dir);
     len += dir.len;
     @memcpy(buf[len..][0..stem.len], stem);
     len += stem.len;
     var pid: u32 = if (comptime builtin.os.tag == .windows)
-        // std.c.getpid is a HANDLE there; the spool name only needs the
-        // low bits (uniqueness comes from the pid, not its width).
-        @truncate(@intFromPtr(std.c.getpid()))
+        GetCurrentProcessId()
     else
         @bitCast(std.c.getpid());
     var digits: [20]u8 = undefined;
@@ -2979,26 +3008,46 @@ fn spoolStdinToTempWindows(path: [:0]const u8) ![:0]const u8 {
         null,
     );
     if (fh == null or fh == INVALID_HANDLE_VALUE) return error.StdinSpoolFailed;
-    defer _ = CloseHandle(fh.?);
+    var fh_open = true;
+    defer if (fh_open) {
+        _ = CloseHandle(fh.?);
+    };
     const stdin_h = GetStdHandle(-10);
-    if (stdin_h == null or stdin_h == INVALID_HANDLE_VALUE) return error.StdinSpoolFailed;
+    if (stdin_h == null or stdin_h == INVALID_HANDLE_VALUE) {
+        _ = CloseHandle(fh.?);
+        fh_open = false;
+        _ = DeleteFileW(@ptrCast(&path_w));
+        return error.StdinSpoolFailed;
+    }
     var chunk: [64 * 1024]u8 = undefined;
     var total: usize = 0;
     while (true) {
         var got: u32 = 0;
-        if (ReadFile(stdin_h.?, &chunk, chunk.len, &got, null) == 0) return error.StdinSpoolFailed;
+        if (ReadFile(stdin_h.?, &chunk, chunk.len, &got, null) == 0) {
+            // Windows anonymous pipes signal EOF with FALSE + ERROR_BROKEN_PIPE (109).
+            if (GetLastError() == 109) break;
+            _ = CloseHandle(fh.?);
+            fh_open = false;
+            _ = DeleteFileW(@ptrCast(&path_w));
+            return error.StdinSpoolFailed;
+        }
         if (got == 0) break;
         total += got;
         if (total > STDIN_MAX_BYTES) {
+            _ = CloseHandle(fh.?);
+            fh_open = false;
             _ = DeleteFileW(@ptrCast(&path_w));
             return error.StdinTooLarge;
         }
         var off: usize = 0;
         while (off < got) {
             var wrote: u32 = 0;
-            if (WriteFile(fh.?, chunk[off..got].ptr, @intCast(got - off), &wrote, null) == 0)
+            if (WriteFile(fh.?, chunk[off..got].ptr, @intCast(got - off), &wrote, null) == 0 or wrote == 0) {
+                _ = CloseHandle(fh.?);
+                fh_open = false;
+                _ = DeleteFileW(@ptrCast(&path_w));
                 return error.StdinSpoolFailed;
-            if (wrote == 0) return error.StdinSpoolFailed;
+            }
             off += wrote;
         }
     }
@@ -3009,6 +3058,9 @@ extern "kernel32" fn CreateFileW(lpFileName: [*:0]const u16, dwDesiredAccess: u3
 extern "kernel32" fn ReadFile(hFile: *anyopaque, lpBuffer: [*]u8, nBytes: u32, lpRead: *u32, lpOverlapped: ?*anyopaque) callconv(.winapi) c_int;
 extern "kernel32" fn CloseHandle(hObject: *anyopaque) callconv(.winapi) c_int;
 extern "kernel32" fn DeleteFileW(lpFileName: [*:0]const u16) callconv(.winapi) c_int;
+extern "kernel32" fn GetTempPathW(nBufferLength: u32, lpBuffer: [*]u16) callconv(.winapi) u32;
+extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var in_fence: simd.FenceState = .{};
@@ -4954,6 +5006,19 @@ test "link routing: anchors, local .md, external (#46)" {
     try t.expectEqualStrings("/docs/sub/sub/nested.md", resolveDocPath("sub/nested.md", &rbuf).?);
     try t.expectEqualStrings("/abs/x.md", resolveDocPath("/abs/x.md", &rbuf).?);
     try t.expect(resolveDocPath("", &rbuf) == null);
+    // Windows drive paths & backslash separators.
+    setDocDir("C:\\docs\\sub\\file.md");
+    try t.expectEqualStrings("C:\\docs\\sub", g_doc_dir);
+    try t.expectEqualStrings("C:\\docs\\sub\\other.md", resolveDocPath("other.md", &rbuf).?);
+    try t.expectEqualStrings("C:\\docs\\sub\\sub/nested.md", resolveDocPath("sub/nested.md", &rbuf).?);
+    try t.expectEqualStrings("C:\\abs\\x.md", resolveDocPath("C:\\abs\\x.md", &rbuf).?);
+    try t.expectEqualStrings("C:/abs/x.md", resolveDocPath("C:/abs/x.md", &rbuf).?);
+    try t.expectEqualStrings("\\\\server\\share\\x.md", resolveDocPath("\\\\server\\share\\x.md", &rbuf).?);
+    setDocDir("C:/docs/sub/file.md");
+    try t.expectEqualStrings("C:/docs/sub/other.md", resolveDocPath("other.md", &rbuf).?);
+    setDocDir("C:\\root.md");
+    try t.expectEqualStrings("C:", g_doc_dir);
+    try t.expectEqualStrings("C:/sibling.md", resolveDocPath("sibling.md", &rbuf).?);
 }
 test "image completeness contracts: doc-dir resolve + URL session (#45)" {
     // Ship builds carry no test hooks: trivially passes there (same gate

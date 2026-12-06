@@ -417,12 +417,14 @@ static const WCHAR* face_fallback(int is_mono, int is_heading) {
     if (is_heading) return L"Segoe UI";
     return L"Georgia";
 }
-// Bidi run scan (issue #50 follow-up): 1 when the UTF-8 run holds any
-// Hebrew/Arabic-script codepoint the bundled faces cannot cover (their
-// cmaps carry zero Hebrew/Arabic glyphs — verified per-file), else 0.
+// Script fallback scan (issue #50 follow-up + Greek coverage):
+//   1 = Hebrew/Arabic-script codepoints (RTL; bundled faces have zero coverage)
+//   2 = Greek / Greek Extended codepoints (LTR; IBM Plex Serif lacks Greek)
+//   0 = primary bundled face covers the run
 // Pure byte walk, no DC, no allocation; hot path stays zero-alloc.
-static int run_needs_bidi_face(const char* text, int len) {
+static int run_script_fallback(const char* text, int len) {
     if (!text || len <= 0) return 0;
+    int fallback = 0;
     int i = 0;
     while (i < len) {
         unsigned char c = (unsigned char)text[i];
@@ -445,13 +447,23 @@ static int run_needs_bidi_face(const char* text, int len) {
         // Hebrew + Arabic-family scripts, incl. presentation forms —
         // the same RTL ranges src/core/bidi.zig detects (minus the
         // weak Arabic-Indic digit carve-outs, which alone still need
-        // the covering face to avoid .notdef).
+        // the covering face to avoid .notdef). Takes precedence over
+        // Greek since face_bidi covers both RTL and Greek.
         if ((cp >= 0x0590 && cp <= 0x08FF) ||
             (cp >= 0xFB1D && cp <= 0xFDFD) ||
             (cp >= 0xFE70 && cp <= 0xFEFF)) return 1;
+        // Greek and Coptic (U+0370..U+03FF) + Greek Extended (U+1F00..U+1FFF):
+        // LTR script, so never sets ETO_RTLREADING, but needs a system
+        // fallback face (Georgia / Segoe UI / Consolas) to avoid tofu boxes.
+        if ((cp >= 0x0370 && cp <= 0x03FF) ||
+            (cp >= 0x1F00 && cp <= 0x1FFF)) fallback = 2;
         i += adv;
     }
-    return 0;
+    return fallback;
+}
+// Bidi run scan: strictly Hebrew/Arabic RTL scripts (never Greek).
+static int run_needs_bidi_face(const char* text, int len) {
+    return run_script_fallback(text, len) == 1;
 }
 // Bidi covering faces: run-shaped typography (Times New Roman body,
 // Courier New mono — both carry full Hebrew + Arabic per the
@@ -461,23 +473,23 @@ static const WCHAR* face_bidi(int is_mono) {
 }
 // Realize (and cache) an HFONT for this run. One-entry cache — the
 // reader draws long runs of identical style, so hit rate is high; misses
-// just recreate (no leak: the old font is deleted). The bidi bit joins the
-// key: Hebrew/Arabic runs select a covering face (the bundled faces carry
-// zero Hebrew/Arabic glyphs, and GDI linking otherwise substitutes an
-// environment-dependent Arial — issue #50 follow-up). NOTE: Zig-side
-// layout (measureTextEx) still uses the Plex-fallback width for these
-// runs (the #50 known limit), so this only changes glyphs, not geometry.
+// just recreate (no leak: the old font is deleted). The fallback class
+// joins the key: Hebrew/Arabic runs select face_bidi (Times New Roman /
+// Courier New), Greek runs select face_fallback (Georgia / Segoe UI /
+// Consolas) because IBM Plex Serif lacks Greek glyphs, while keeping
+// ETO_RTLREADING strictly for Hebrew/Arabic.
 static HFONT font_for_run_ex(float font_size, int is_bold, int is_italic, int is_mono, int is_heading,
                              const char* text, int len) {
     register_app_fonts();
-    int bidi = run_needs_bidi_face(text, len);
+    int fallback = run_script_fallback(text, len);
     static float c_size = -1; static int c_b = -1, c_i = -1, c_m = -1, c_h = -1, c_d = -1;
     if (g_font_cache && c_size == font_size && c_b == is_bold && c_i == is_italic &&
-        c_m == is_mono && c_h == is_heading && c_d == bidi) return g_font_cache;
+        c_m == is_mono && c_h == is_heading && c_d == fallback) return g_font_cache;
     if (g_font_cache) { DeleteObject(g_font_cache); g_font_cache = NULL; }
     int px = (int)floorf(font_size + 0.5f);
     if (px < 1) px = 1;
-    const WCHAR* primary = bidi ? face_bidi(is_mono)
+    const WCHAR* primary = (fallback == 1) ? face_bidi(is_mono)
+        : (fallback == 2) ? face_fallback(is_mono, is_heading)
         : (is_mono && !g_mono_font_loaded) ? face_fallback(1, 0)
         : face_for_style(is_bold, is_italic, is_mono, is_heading);
     const WCHAR* faces[2] = { primary, face_fallback(is_mono, is_heading) };
@@ -489,7 +501,7 @@ static HFONT font_for_run_ex(float font_size, int is_bold, int is_italic, int is
             pitch_family, faces[k]);
         if (g_font_cache) break;
     }
-    c_size = font_size; c_b = is_bold; c_i = is_italic; c_m = is_mono; c_h = is_heading; c_d = bidi;
+    c_size = font_size; c_b = is_bold; c_i = is_italic; c_m = is_mono; c_h = is_heading; c_d = fallback;
     return g_font_cache;
 }
 static HFONT font_for_run(float font_size, int is_bold, int is_italic, int is_mono, int is_heading) {
