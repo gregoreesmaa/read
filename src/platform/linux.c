@@ -21,6 +21,7 @@
 #include <sys/time.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -1647,6 +1648,7 @@ static int decode_png_libpng(const char* path, unsigned char** out_px, int* out_
 // (zero link-time deps; opaque C API with no struct-layout coupling).
 static int decode_image_gdk_pixbuf(const char* path, unsigned char** out_px, int* out_w, int* out_h) {
     static int tried = 0;
+    static void* (*fn_info)(const char*, int*, int*) = NULL;
     static void* (*fn_new)(const char*, void**) = NULL;
     static int (*fn_w)(const void*) = NULL;
     static int (*fn_h)(const void*) = NULL;
@@ -1658,6 +1660,7 @@ static int decode_image_gdk_pixbuf(const char* path, unsigned char** out_px, int
         tried = 1;
         void* h = dlopen("libgdk_pixbuf-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
         if (h) {
+            fn_info  = (void* (*)(const char*, int*, int*))dlsym(h, "gdk_pixbuf_get_file_info");
             fn_new   = (void* (*)(const char*, void**))dlsym(h, "gdk_pixbuf_new_from_file");
             fn_w     = (int (*)(const void*))dlsym(h, "gdk_pixbuf_get_width");
             fn_h     = (int (*)(const void*))dlsym(h, "gdk_pixbuf_get_height");
@@ -1669,6 +1672,11 @@ static int decode_image_gdk_pixbuf(const char* path, unsigned char** out_px, int
         }
     }
     if (!fn_new) return 0;
+    if (fn_info) {
+        int fw = 0, fh = 0;
+        if (!fn_info(path, &fw, &fh) || fw <= 0 || fh <= 0 || fw > 8192 || fh > 8192)
+            return 0;
+    }
     void* pb = fn_new(path, NULL);
     if (!pb) return 0;
     int w = fn_w(pb), hh = fn_h(pb), rs = fn_rs(pb), nc = fn_nc(pb);
@@ -2377,7 +2385,14 @@ static int has_prefix_ci(const char* s, int len, const char* prefix) {
 }
 
 // External link opener (#46): xdg-open via posix_spawnp (never blocks).
+static pid_t url_pids[8] = {0};
+static int url_pid_pos = 0;
+
 void platform_open_url_external(const char* url, int url_len) {
+    for (int i = 0; i < 8; i++) {
+        if (url_pids[i] > 0 && waitpid(url_pids[i], NULL, WNOHANG) != 0)
+            url_pids[i] = 0;
+    }
     if (url == 0 || url_len <= 0) return;
     if (!has_prefix_ci(url, url_len, "http://") &&
         !has_prefix_ci(url, url_len, "https://") &&
@@ -2393,10 +2408,24 @@ void platform_open_url_external(const char* url, int url_len) {
     char* const argv[] = { (char*)"xdg-open", buf, NULL };
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     for (int fd = 1; fd <= 2; fd++)
         posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_WRONLY, 0);
-    posix_spawnp(&pid, "xdg-open", &actions, NULL, argv, environ);
+    int rc = posix_spawnp(&pid, "xdg-open", &actions, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&actions);
+    if (rc == 0 && pid > 0) {
+        int slot = -1;
+        for (int i = 0; i < 8; i++) {
+            if (url_pids[i] <= 0) { slot = i; break; }
+        }
+        if (slot < 0) {
+            slot = url_pid_pos;
+            url_pid_pos = (url_pid_pos + 1) & 7;
+            if (url_pids[slot] > 0)
+                (void)waitpid(url_pids[slot], NULL, WNOHANG);
+        }
+        url_pids[slot] = pid;
+    }
 }
 
 // ---------------------------------------------------------------------------

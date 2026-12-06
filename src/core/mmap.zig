@@ -345,7 +345,7 @@ pub fn goldilocksWindow(
     const below = window_hint_bytes * goldilocks_screens_below;
     return .{
         .start = if (visible_start > above) visible_start - above else 0,
-        .end = @min(if (visible_end > total_len - below) total_len else visible_end + below, total_len),
+        .end = @min(visible_end +| below, total_len),
     };
 }
 
@@ -420,6 +420,20 @@ test "mmap: scroll window keeps viewport +/-1 screen of bytes" {
     const end = goldilocksScrollWindow(1e9, 900.0, 1 << 20, 65536);
     try std.testing.expectEqual(@as(usize, 1 << 20), end.end);
     try std.testing.expect(end.start < end.end);
+}
+
+test "mmap: goldilocksWindow clamps without underflow when total_len < window_hint_bytes" {
+    // Small file smaller than one screen hint: previously underflowed `total_len - below`.
+    const small = goldilocksWindow(0, 50, 100, 65536);
+    try std.testing.expectEqual(@as(usize, 0), small.start);
+    try std.testing.expectEqual(@as(usize, 100), small.end);
+    const tiny = goldilocksWindow(0, 0, 0, 65536);
+    try std.testing.expectEqual(@as(usize, 0), tiny.start);
+    try std.testing.expectEqual(@as(usize, 0), tiny.end);
+    // Saturating add never overflows when visible_end is near maxInt(usize).
+    const sat = goldilocksWindow(0, std.math.maxInt(usize) - 10, 500, 65536);
+    try std.testing.expectEqual(@as(usize, 0), sat.start);
+    try std.testing.expectEqual(@as(usize, 500), sat.end);
 }
 
 test "mmap: willneed window is capped, zero for empty" {

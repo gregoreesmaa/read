@@ -88,6 +88,7 @@ static void read_open_file_url(NSURL* u); // defined at end-of-file (#43)
 static NSURL* read_drop_url(id sender); // defined at end-of-file (#43)
 static int image_url_is_remote(NSString* s); // defined at end-of-file
 static NSURLSession* image_session(void); // defined at end-of-file
+static void image_fetch_start(int slot, uint64_t gen, NSURL* u); // defined at end-of-file
 static int image_path_exists_joined(const char* dir, NSString* rel); // ditto
 // Heading outline picker (#48): C core at end-of-file. Trivial wrappers
 // are inlined into the delegate methods below (a call costs more than the
@@ -3316,7 +3317,32 @@ typedef struct {
     float       last_h;
     BOOL        has_rect;
     BOOL        occupied;        // slot live (#387: fixed ring, reuse on evict)
+    uint64_t    gen;             // monotonic slot generation (guards async arrivals)
 } CachedImageRecord;
+
+typedef struct {
+    CGImageSourceRef src;
+    CGImageRef*      frames;
+    double*          frame_delays;
+    int              frame_count;
+    int              primed_frames;
+    float            natural_w;
+    float            natural_h;
+    BOOL             failed;
+} DecodedImage;
+
+static void decoded_image_free(DecodedImage* d) {
+    if (!d) return;
+    if (d->src) { CFRelease(d->src); d->src = NULL; }
+    if (d->frames) {
+        for (int i = 0; i < d->frame_count; i++)
+            if (d->frames[i]) CGImageRelease(d->frames[i]);
+        free(d->frames);
+        d->frames = NULL;
+    }
+    if (d->frame_delays) { free(d->frame_delays); d->frame_delays = NULL; }
+    d->frame_count = 0;
+}
 
 // #387 safe subset: cap live images at 12 (was 64 unbounded, never freed).
 // Decode behavior unchanged (GIF frames still decode as before — decode-on-
@@ -3326,6 +3352,7 @@ typedef struct {
 #define MAX_IMAGE_CACHE 12
 static CachedImageRecord g_image_cache[MAX_IMAGE_CACHE];
 static unsigned long g_image_use_seq = 0;
+static uint64_t g_image_gen = 1;
 
 // Release a record's retained decodes + heap arrays (idempotent). Called on
 // eviction and doc-switch; the slot itself is static storage. Also releases
@@ -3358,12 +3385,14 @@ static void image_free_record(CachedImageRecord* rec) {
     rec->url[0] = '\0';
     rec->resolved[0] = '\0';
     rec->occupied = NO;
+    rec->gen = ++g_image_gen;
 }
 
 // Drop every live image (doc-switch): bounded RSS across documents, no
 // cross-doc stale hits. In-flight arrivals land after the clear and find
-// occupied == NO, so they drop their pixels with no repaint.
+// occupied == NO or mismatched gen, so they drop their pixels with no repaint.
 static void image_cache_clear(void) {
+    ++g_image_gen;
     for (int i = 0; i < MAX_IMAGE_CACHE; i++)
         if (g_image_cache[i].occupied) image_free_record(&g_image_cache[i]);
 }
@@ -3485,8 +3514,8 @@ static NSString* resolve_image_path(NSString* pathStr) {
     return nil;
 }
 
-// Forward: vector fallback defined alongside load_image_sync below.
-static void rasterize_vector_into_record(NSString* resolvedPath, CachedImageRecord* rec);
+// Forward: vector fallback defined alongside load_image_sync_decoded below.
+static void rasterize_vector_into_decoded(NSString* resolvedPath, DecodedImage* out);
 
 // Forward: decode primer lives at end-of-file (see note there) so its
 // __text bytes don't shift the hot mid-file layout.
@@ -3494,41 +3523,57 @@ static int prime_frame_decode(CGImageRef img);
 // (decode_frame_on_demand is forward-declared once above, before first use
 // in the GIF tick.)
 
-// Decode frames from a CGImageSource into the cache record, on demand
-// (#390): frame 0 decodes now (natural size + first paint); remaining
-// frames decode lazily at display time via decode_frame_on_demand below.
-// Previously every frame decoded + primed up front, so a 44-frame GIF paid
-// 44 decodes + 44 primes at load; now load pays 1 + 1. Frame properties
-// (delays) still parse for every frame — cheap metadata, no pixel decode.
-// (Eviction/LRU ring + bounded 12-slot cache per #387 — untouched.)
-static void load_image_source_into_record(CGImageSourceRef src, CachedImageRecord* rec) {
+// Decode frames from a CGImageSource into a local DecodedImage off-main
+// (never mutates CachedImageRecord directly). Enforces pre-decode 8192px
+// bounds and 512-frame cap before allocating. Returns -1 when rejected by
+// the 8192px dimension cap (callers must fail closed and skip fallbacks).
+static int load_image_source_into_decoded(CGImageSourceRef src, DecodedImage* out) {
     size_t count = CGImageSourceGetCount(src);
-    if (count == 0) { rec->failed = YES; return; }
+    if (count == 0) { out->failed = YES; return 0; }
+
+    NSDictionary* p0 = (__bridge_transfer NSDictionary*)
+        CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+    if (p0) {
+        NSNumber* pw = p0[(id)kCGImagePropertyPixelWidth];
+        NSNumber* ph = p0[(id)kCGImagePropertyPixelHeight];
+        if ((pw && [pw integerValue] > 8192) || (ph && [ph integerValue] > 8192)) {
+            out->failed = YES;
+            return -1;
+        }
+    }
 
     // Get natural pixel size from first frame
     CGImageRef first = CGImageSourceCreateImageAtIndex(src, 0, NULL);
-    if (!first) { rec->failed = YES; return; }
-    rec->natural_w = (float)CGImageGetWidth(first);
-    rec->natural_h = (float)CGImageGetHeight(first);
+    if (!first) { out->failed = YES; return 0; }
+    size_t fw = CGImageGetWidth(first);
+    size_t fh = CGImageGetHeight(first);
+    if (fw == 0 || fh == 0 || fw > 8192 || fh > 8192) {
+        CGImageRelease(first);
+        out->failed = YES;
+        return -1;
+    }
+    out->natural_w = (float)fw;
+    out->natural_h = (float)fh;
 
 #ifdef READ_ANIMATED_GIF
-    rec->frames       = (CGImageRef*)malloc(sizeof(CGImageRef) * count);
-    rec->frame_delays = (double*)malloc(sizeof(double) * count);
-    if (!rec->frames || !rec->frame_delays) {
-        free(rec->frames); free(rec->frame_delays);
-        rec->frames = NULL; rec->frame_delays = NULL;
-        CGImageRelease(first); rec->failed = YES; return;
+    if (count > 512) count = 512;
+    out->frames       = (CGImageRef*)malloc(sizeof(CGImageRef) * count);
+    out->frame_delays = (double*)malloc(sizeof(double) * count);
+    if (!out->frames || !out->frame_delays) {
+        free(out->frames); free(out->frame_delays);
+        out->frames = NULL; out->frame_delays = NULL;
+        CGImageRelease(first); out->failed = YES; return 0;
     }
-    rec->frame_count  = (int)count;
-    rec->primed_frames = 0;
-    rec->frames[0]    = first; // already retained by Create
-    rec->primed_frames += prime_frame_decode(first);
+    out->frame_count   = (int)count;
+    out->primed_frames = 0;
+    out->frames[0]     = first; // already retained by Create
+    out->primed_frames += prime_frame_decode(first);
     // Frames past 0 stay NULL until displayed (decode_frame_on_demand).
     // Keep the source alive for on-demand decodes; NULL when the record
     // dies or the source cannot be retained (then later frames fail to
     // the still frame 0, exactly the old static behavior).
-    for (size_t i = 1; i < count; i++) rec->frames[i] = NULL;
-    rec->src = (CGImageSourceRef)CFRetain(src);
+    for (size_t i = 1; i < count; i++) out->frames[i] = NULL;
+    out->src = (CGImageSourceRef)CFRetain(src);
 
     // Extract per-frame delays (GIF {GIFDelayTime} property)
     for (size_t i = 0; i < count; i++) {
@@ -3542,19 +3587,20 @@ static void load_image_source_into_record(CGImageSourceRef src, CachedImageRecor
                 d = gifProps[(id)kCGImagePropertyGIFDelayTime];
             if (d) delay = [d doubleValue];
         }
-        rec->frame_delays[i] = delay;
+        out->frame_delays[i] = delay;
     }
 #else
     // Static ship build: first frame only. Animated GIFs render as stills:
     // no extra frame decodes, no per-frame delay property parsing.
-    rec->frames = (CGImageRef*)malloc(sizeof(CGImageRef));
-    rec->frame_delays = NULL;
-    if (!rec->frames) { CGImageRelease(first); rec->failed = YES; return; }
-    rec->frame_count = 1;
-    rec->primed_frames = 0;
-    rec->frames[0] = first; // already retained by Create
-    rec->primed_frames += prime_frame_decode(first);
+    out->frames = (CGImageRef*)malloc(sizeof(CGImageRef));
+    out->frame_delays = NULL;
+    if (!out->frames) { CGImageRelease(first); out->failed = YES; return 0; }
+    out->frame_count = 1;
+    out->primed_frames = 0;
+    out->frames[0] = first; // already retained by Create
+    out->primed_frames += prime_frame_decode(first);
 #endif
+    return 0;
 }
 
 // Display-time frame fault (#390): decode frame `idx` on first display,
@@ -3578,48 +3624,44 @@ static void decode_frame_on_demand(CachedImageRecord* rec, int idx) {
 #endif
 }
 
-// Synchronously populate a cache slot from a local file path. Remote URLs
-// never reach here: kick_image_load routes them to the async URL session,
-// so no synchronous network fetch exists anywhere on any path (#45).
-static void load_image_sync(CachedImageRecord* rec, NSString* pathStr) {
+// Synchronously decode a local file path into a temporary DecodedImage
+// off-main (never mutates CachedImageRecord). Remote URLs never reach here.
+static void load_image_sync_decoded(NSString* pathStr, DecodedImage* out) {
     // Vector-first (#390): SVG/PDF hit the AppKit rasterizer without paying
     // for a doomed ImageIO source creation + frame-0 probe first. The
-    // extension check is advisory only — rasterize_vector_into_record still
+    // extension check is advisory only — rasterize_vector_into_decoded still
     // fails closed to a placeholder for mislabeled files.
     NSString* ext = [[pathStr pathExtension] lowercaseString];
     if ([ext isEqualToString:@"svg"] || [ext isEqualToString:@"pdf"]) {
-        rasterize_vector_into_record(pathStr, rec);
-        if (rec->frame_count == 0) rec->failed = YES;
-        rec->loading = NO;
+        rasterize_vector_into_decoded(pathStr, out);
+        if (out->frame_count == 0) out->failed = YES;
         return;
     }
     CGImageSourceRef src = nil;
     NSURL* fu = [NSURL fileURLWithPath:pathStr];
     if (fu) src = CGImageSourceCreateWithURL((__bridge CFURLRef)fu, NULL);
 
+    int rc = 0;
     if (src) {
-        load_image_source_into_record(src, rec);
+        rc = load_image_source_into_decoded(src, out);
         CFRelease(src);
     }
     // Vector fallback (SVG/PDF): ImageIO cannot rasterize these
     // (CreateImageAtIndex returns NULL), but AppKit can. Rasterize once at
     // 2x (capped) and cache a single still frame; draw, sizing, and
-    // single-frame stillness work unchanged.
-    if (rec->frame_count == 0) {
-        // The ImageIO attempt above marks failed=YES when it yields zero
-        // frames (always, for SVG/PDF). The vector fallback below is
-        // decisive: clear the stale flag so a successful rasterize sticks.
-        rec->failed = NO;
-        rasterize_vector_into_record(pathStr, rec);
-        if (rec->frame_count == 0) rec->failed = YES;
+    // single-frame stillness work unchanged. Skip fallback if rejected by
+    // the 8192px raster dimension cap (rc < 0).
+    if (rc >= 0 && out->frame_count == 0) {
+        out->failed = NO;
+        rasterize_vector_into_decoded(pathStr, out);
+        if (out->frame_count == 0) out->failed = YES;
     }
-    rec->loading = NO;
 }
 
 // Rasterize a vector image (SVG/PDF) via AppKit into a single cached frame.
 // Natural size stays in points (layout fits it like any raster); the cached
 // frame is 2x for Retina-crisp downscale draws.
-static void rasterize_vector_into_record(NSString* resolvedPath, CachedImageRecord* rec) {
+static void rasterize_vector_into_decoded(NSString* resolvedPath, DecodedImage* out) {
     NSImage* ni = [[NSImage alloc] initWithContentsOfFile:resolvedPath];
     if (!ni || ![ni isValid]) return;
     NSSize pts = [ni size];
@@ -3634,21 +3676,20 @@ static void rasterize_vector_into_record(NSString* resolvedPath, CachedImageReco
     NSRect proposed = NSMakeRect(0, 0, rs.width, rs.height);
     CGImageRef cg = [ni CGImageForProposedRect:&proposed context:nil hints:nil];
     if (!cg || CGImageGetWidth(cg) < 1 || CGImageGetHeight(cg) < 1) return;
-    rec->frames = malloc(sizeof(CGImageRef));
-    rec->frame_delays = malloc(sizeof(double));
-    if (!rec->frames || !rec->frame_delays) {
-        free(rec->frames); free(rec->frame_delays);
-        rec->frames = NULL; rec->frame_delays = NULL;
+    out->frames = malloc(sizeof(CGImageRef));
+    out->frame_delays = malloc(sizeof(double));
+    if (!out->frames || !out->frame_delays) {
+        free(out->frames); free(out->frame_delays);
+        out->frames = NULL; out->frame_delays = NULL;
         return;
     }
-    rec->frames[0] = CGImageRetain(cg);
-    rec->frame_delays[0] = 0.0;
-    rec->frame_count = 1;
+    out->frames[0] = CGImageRetain(cg);
+    out->frame_delays[0] = 0.0;
+    out->frame_count = 1;
     // CGImageForProposedRect rasterizes eagerly: pixels are already warm.
-    rec->primed_frames = 1;
-    rec->cur_frame = 0;
-    rec->natural_w = (float)pts.width;
-    rec->natural_h = (float)pts.height;
+    out->primed_frames = 1;
+    out->natural_w = (float)pts.width;
+    out->natural_h = (float)pts.height;
 }
 
 // Startup economy: image decodes are dispatched only once g_images_armed
@@ -3678,8 +3719,7 @@ void platform_arm_images(void) {
         NSString* resolved = nil;
         if (rec->resolved[0] != '\0') {
             resolved = [[NSString alloc] initWithUTF8String:rec->resolved];
-            if (resolved &&
-                ![resolved hasPrefix:@"http://"] && ![resolved hasPrefix:@"https://"] &&
+            if (resolved && !image_url_is_remote(resolved) &&
                 ![[NSFileManager defaultManager] fileExistsAtPath:resolved]) {
                 resolved = nil;
             }
@@ -3763,44 +3803,67 @@ static void image_load_completed(CachedImageRecord* rec) {
 #endif
 }
 
-static void kick_image_load(CachedImageRecord* rec, NSString* resolved) {
-    // Remote images (#45): async system URL session — never blocks first
-    // paint, scroll, or layout. The completion decodes off-main and lands
-    // through the same image_load_completed arrival as local files, so a
-    // broken/blocked load degrades to the identical muted placeholder.
-    // Caps (#390, mirror of remote_policy.zig): MAX_IMAGE_BYTES via the
-    // delegate's didReceiveResponse cancel + byte counter, 8 s timeouts,
-    // max 3 redirects — enforced in image_session/delegate below.
-    if (image_url_is_remote(resolved)) {
-        NSURL* u = [NSURL URLWithString:resolved];
-        if (!u) { rec->failed = YES; rec->loading = NO; image_load_completed(rec); return; }
-        [[image_session() dataTaskWithURL:u completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
-            (void)resp;
-            if (data && !err) {
-                CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-                if (src) {
-                    load_image_source_into_record(src, rec);
-                    CFRelease(src);
-                }
-            }
-            // No vector fallback for remote bytes (AppKit needs a file for
-            // SVG/PDF): undecodable remotes fail into the placeholder.
-            if (rec->frame_count == 0) rec->failed = YES;
-            rec->loading = NO;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                image_load_completed(rec);
-            });
-        }] resume];
+// Commit a background-decoded image onto its cache record on the main thread.
+// If the slot was evicted, cleared, or reused (gen mismatch), frees the
+// temporary DecodedImage cleanly with zero mutation and zero repaint.
+static void image_commit_decoded(CachedImageRecord* rec, uint64_t expected_gen, DecodedImage* d) {
+    if (!rec || !rec->occupied || rec->gen != expected_gen) {
+        decoded_image_free(d);
         return;
     }
-    // Capture for block. The copy pins the path across eviction/doc-switch;
-    // arrivals that find occupied == NO drop their pixels (no stale
-    // write-back — see image_load_completed).
+    if (rec->src) { CFRelease(rec->src); rec->src = NULL; }
+    if (rec->frames) {
+        for (int i = 0; i < rec->frame_count; i++)
+            if (rec->frames[i]) CGImageRelease(rec->frames[i]);
+        free(rec->frames);
+        rec->frames = NULL;
+    }
+    if (rec->frame_delays) { free(rec->frame_delays); rec->frame_delays = NULL; }
+    rec->src           = d->src;           d->src = NULL;
+    rec->frames        = d->frames;        d->frames = NULL;
+    rec->frame_delays  = d->frame_delays;  d->frame_delays = NULL;
+    rec->frame_count   = d->frame_count;   d->frame_count = 0;
+    rec->primed_frames = d->primed_frames;
+    rec->cur_frame     = 0;
+    rec->natural_w     = d->natural_w;
+    rec->natural_h     = d->natural_h;
+    rec->failed        = (d->failed || rec->frame_count == 0) ? YES : NO;
+    rec->loading       = NO;
+    image_load_completed(rec);
+}
+
+static void kick_image_load(CachedImageRecord* rec, NSString* resolved) {
+    // Remote images (#45): async delegate-driven URL session — enforces
+    // HTTPS-only, no embedded credentials, READ_REMOTE_MAX_BYTES, 8 s
+    // timeouts, and max 3 redirects. Never blocks first paint, scroll, or
+    // layout; decodes off-main and commits via image_commit_decoded.
+    uint64_t my_gen = rec->gen;
+    if (image_url_is_remote(resolved)) {
+        NSURL* u = [NSURL URLWithString:resolved];
+        if (!u || ![[u.scheme lowercaseString] isEqualToString:@"https"] ||
+            u.user != nil || u.password != nil) {
+            rec->failed = YES; rec->loading = NO;
+            image_load_completed(rec);
+            return;
+        }
+        int slot = (int)(rec - g_image_cache);
+        if (slot < 0 || slot >= MAX_IMAGE_CACHE) {
+            rec->failed = YES; rec->loading = NO;
+            image_load_completed(rec);
+            return;
+        }
+        image_fetch_start(slot, my_gen, u);
+        return;
+    }
+    // Capture path + generation for off-main decode; rec is never mutated
+    // off-main and stale arrivals drop their DecodedImage on main.
     NSString* resolvedCopy = [resolved copy];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        load_image_sync(rec, resolvedCopy);
+        DecodedImage out = {0};
+        load_image_sync_decoded(resolvedCopy, &out);
         dispatch_async(dispatch_get_main_queue(), ^{
-            image_load_completed(rec);
+            DecodedImage d = out;
+            image_commit_decoded(rec, my_gen, &d);
         });
     });
 }
@@ -3828,8 +3891,7 @@ static NSString* image_path_for_record(CachedImageRecord* rec, const char* url, 
                                                encoding:NSUTF8StringEncoding];
     if (!pathStr) return nil;
     NSString* resolved = resolve_image_path(pathStr);
-    if (resolved && resolved != pathStr &&
-        ![resolved hasPrefix:@"http://"] && ![resolved hasPrefix:@"https://"]) {
+    if (resolved && resolved != pathStr && !image_url_is_remote(resolved)) {
         const char* rp = [resolved UTF8String];
         if (rp) {
             size_t n = strlen(rp);
@@ -3869,6 +3931,7 @@ static CachedImageRecord* get_or_load_image_record(const char* url, int url_len)
         image_free_record(rec);
     }
     memset(rec, 0, sizeof(*rec));
+    rec->gen = ++g_image_gen;
     memcpy(rec->url, url, url_len);
     rec->url[url_len] = '\0';
     rec->loading = YES;
@@ -4548,7 +4611,9 @@ void platform_open_url_external(const char* url, int url_len) {
 // Image completeness (#45): helpers kept at end-of-file per the SIZE NOTE
 // (see prime_frame_decode above).
 static int image_url_is_remote(NSString* s) {
-    return ([s hasPrefix:@"http://"] || [s hasPrefix:@"https://"]) ? 1 : 0;
+    if (!s) return 0;
+    return ([s rangeOfString:@"https://" options:NSCaseInsensitiveSearch | NSAnchoredSearch].location != NSNotFound ||
+            [s rangeOfString:@"http://" options:NSCaseInsensitiveSearch | NSAnchoredSearch].location != NSNotFound) ? 1 : 0;
 }
 
 // Shared remote-fetch session: ephemeral (no disk persistence), NO shared
@@ -4559,37 +4624,20 @@ static int image_url_is_remote(NSString* s) {
 // (3) and MAX_IMAGE_BYTES (8 MiB) are enforced by the delegate below.
 #define READ_REMOTE_MAX_BYTES (8 * 1024 * 1024)
 #define READ_REMOTE_MAX_REDIRECTS 3
-// Fetch delegate (#390): enforces what dataTaskWithURL:completionHandler:
-// cannot — (1) cancel over-budget bodies in didReceiveResponse via
-// expectedContentLength, (2) accumulate a byte counter in didReceiveData
-// and cancel past MAX_IMAGE_BYTES (unbounded NSData otherwise), (3) cap
-// redirects at 3. Completion blocks still receive (nil-data, cancelled)
-// for over-budget loads and fail into the placeholder.
+// Delegate-driven fetch (#390): dataTaskWithURL: (no completionHandler) so
+// NSURLSessionDataDelegate callbacks actually fire. Per-slot tables are
+// touched exclusively on image_session().delegateQueue (serial max-1), so
+// no locks are needed.
 @interface ImageFetchDelegate : NSObject <NSURLSessionDataDelegate>
 @end
-// Per-task counters without NSDictionary (no heap churn per byte batch):
-// tasks are few (bounded by the 64-slot image cache), so a small static
-// ring suffices. Past 16 CONCURRENT fetches two live tasks may share a
-// slot: byte counts merge and the sharers may cancel early — fail-safe
-// (a placeholder, never an unbounded buffer). Stale slots age out on reuse.
-#define FETCH_TRACK_MAX 16
-static NSURLSessionTask* fetch_task[FETCH_TRACK_MAX] = { nil };
-static long long fetch_bytes[FETCH_TRACK_MAX] = { 0 };
-static int fetch_redirects[FETCH_TRACK_MAX] = { 0 };
-static int fetch_track_pos = 0;
-static int fetch_track_slot(NSURLSessionTask* task) {
-    for (int i = 0; i < FETCH_TRACK_MAX; i++)
+static NSURLSessionTask* fetch_task[MAX_IMAGE_CACHE] = { nil };
+static NSMutableData*    fetch_buf[MAX_IMAGE_CACHE]  = { nil };
+static uint64_t          fetch_gen[MAX_IMAGE_CACHE]  = { 0 };
+static int               fetch_redirects[MAX_IMAGE_CACHE] = { 0 };
+static int fetch_slot_for_task(NSURLSessionTask* task) {
+    for (int i = 0; i < MAX_IMAGE_CACHE; i++)
         if (fetch_task[i] == task) return i;
-    int slot = fetch_track_pos;
-    fetch_track_pos = (fetch_track_pos + 1) % FETCH_TRACK_MAX;
-    fetch_task[slot] = task;
-    fetch_bytes[slot] = 0;
-    fetch_redirects[slot] = 0;
-    return slot;
-}
-static void fetch_track_drop(NSURLSessionTask* task) {
-    for (int i = 0; i < FETCH_TRACK_MAX; i++)
-        if (fetch_task[i] == task) { fetch_task[i] = nil; fetch_bytes[i] = 0; fetch_redirects[i] = 0; }
+    return -1;
 }
 static NSURLSession* image_session(void) {
     static NSURLSession* s = nil;
@@ -4612,11 +4660,31 @@ static NSURLSession* image_session(void) {
     });
     return s;
 }
+static void image_fetch_start(int slot, uint64_t gen, NSURL* u) {
+    NSURLSession* s = image_session();
+    NSURLSessionDataTask* task = [s dataTaskWithURL:u];
+    [s.delegateQueue addOperationWithBlock:^{
+        if (fetch_task[slot]) {
+            [fetch_task[slot] cancel];
+            fetch_task[slot] = nil;
+        }
+        fetch_task[slot] = task;
+        fetch_buf[slot] = [[NSMutableData alloc] init];
+        fetch_gen[slot] = gen;
+        fetch_redirects[slot] = 0;
+        [task resume];
+    }];
+}
 @implementation ImageFetchDelegate
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
         didReceiveResponse:(NSURLResponse *)response
         completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     (void)session;
+    int slot = fetch_slot_for_task(task);
+    if (slot < 0) {
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
     long long expected = [response expectedContentLength];
     if (expected > READ_REMOTE_MAX_BYTES) {
         completionHandler(NSURLSessionResponseCancel);
@@ -4627,9 +4695,16 @@ static NSURLSession* image_session(void) {
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
         didReceiveData:(NSData *)data {
     (void)session;
-    int slot = fetch_track_slot(task);
-    fetch_bytes[slot] += (long long)[data length];
-    if (fetch_bytes[slot] > READ_REMOTE_MAX_BYTES) [task cancel];
+    int slot = fetch_slot_for_task(task);
+    if (slot < 0 || !fetch_buf[slot]) { [task cancel]; return; }
+    NSUInteger cur = [fetch_buf[slot] length];
+    NSUInteger add = [data length];
+    if (add > (NSUInteger)READ_REMOTE_MAX_BYTES || cur > (NSUInteger)READ_REMOTE_MAX_BYTES - add) {
+        fetch_buf[slot] = nil;
+        [task cancel];
+        return;
+    }
+    [fetch_buf[slot] appendData:data];
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
         willPerformHTTPRedirection:(NSHTTPURLResponse *)response
@@ -4641,8 +4716,8 @@ static NSURLSession* image_session(void) {
         completionHandler(nil);
         return;
     }
-    int slot = fetch_track_slot(task);
-    if (fetch_redirects[slot] >= READ_REMOTE_MAX_REDIRECTS) {
+    int slot = fetch_slot_for_task(task);
+    if (slot < 0 || fetch_redirects[slot] >= READ_REMOTE_MAX_REDIRECTS) {
         completionHandler(nil);
         return;
     }
@@ -4651,8 +4726,37 @@ static NSURLSession* image_session(void) {
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
         didCompleteWithError:(NSError *)error {
-    (void)session; (void)error;
-    fetch_track_drop(task);
+    (void)session;
+    int slot = fetch_slot_for_task(task);
+    if (slot < 0) return;
+    NSData* data = fetch_buf[slot];
+    uint64_t my_gen = fetch_gen[slot];
+    fetch_task[slot] = nil;
+    fetch_buf[slot] = nil;
+    fetch_gen[slot] = 0;
+    fetch_redirects[slot] = 0;
+    CachedImageRecord* rec = &g_image_cache[slot];
+    if (error || !data || [data length] == 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DecodedImage empty = {0};
+            empty.failed = YES;
+            image_commit_decoded(rec, my_gen, &empty);
+        });
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        DecodedImage out = {0};
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (src) {
+            load_image_source_into_decoded(src, &out);
+            CFRelease(src);
+        }
+        if (out.frame_count == 0) out.failed = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DecodedImage d = out;
+            image_commit_decoded(rec, my_gen, &d);
+        });
+    });
 }
 @end
 

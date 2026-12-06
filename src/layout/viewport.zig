@@ -1002,7 +1002,7 @@ pub const ViewportConfig = struct {
     /// `[1].` flows exactly like `Foo [bar] [1].`, Markdown 1.0). Null
     /// disables the joint (lines flow separately). Render and measurement
     /// share the config, so both always agree.
-    join_buf: ?*[JOIN_BUF_LEN]u8 = null,
+    join_buf: ?*JoinStore = null,
     /// Plugin render jobs, borrow side (issue #323, PR-1 Task 4). Null
     /// (the default, and every existing caller) keeps today's rendering
     /// bit-identical. Task 5 (main.zig) owns the table and fills it at
@@ -1048,6 +1048,17 @@ pub const PluginEntry = struct {
 
 /// Cross-line reference joint scratch length: two source lines plus a space.
 pub const JOIN_BUF_LEN: usize = 4096;
+
+/// Caller-owned bump arena for cross-line reference joints (frame-lived
+/// borrows like EntityStore and OrderedMarkerStore, reset per layout pass).
+pub const JoinStore = struct {
+    buf: [JOIN_BUF_LEN]u8 = undefined,
+    used: usize = 0,
+
+    pub fn reset(self: *JoinStore) void {
+        self.used = 0;
+    }
+};
 
 pub const ScrollAxisLock = enum {
     none,
@@ -1630,6 +1641,7 @@ pub const FlowCtx = struct {
     cmd_count: *usize,
     defs: []const simd.RefDef = &.{},
     entities: ?*EntityStore = null,
+    join_buf: ?*JoinStore = null,
     /// ZaTeX size query, threaded from ViewportConfig (null keeps math
     /// literal/code-card). Measurement and render share it, so boxes agree.
     math_size_fn: ?MathSizeFn = null,
@@ -2110,7 +2122,7 @@ pub fn mathBoxCacheReset(cache: *MathBoxCache) void {
 }
 
 fn mathBox(tex: []const u8, display: bool, font_px: f32, size_fn: ?MathSizeFn) ?MathBox {
-    return mathBoxCached(tex, display, font_px, size_fn, null);
+    return mathBoxCached(tex, display, font_px, size_fn, null, null);
 }
 
 /// Cache-threaded math-box query (issue #385): same pure query as
@@ -2124,31 +2136,40 @@ fn mathBox(tex: []const u8, display: bool, font_px: f32, size_fn: ?MathSizeFn) ?
 /// Misses call through once and latch successful boxes into the
 /// direct-mapped slot; refusals are not latched so warm frames re-query
 /// the engine and keep typed-error offsets intact.
-fn mathBoxCached(tex: []const u8, display: bool, font_px: f32, size_fn: ?MathSizeFn, cache: ?*MathBoxCache) ?MathBox {
-    const q = size_fn orelse return null;
+inline fn mathBoxCached(tex: []const u8, display: bool, font_px: f32, size_fn: ?MathSizeFn, cache: ?*MathBoxCache, join_buf: ?*const JoinStore) ?MathBox {
     if (comptime math_stub) return null;
-    if (tex.len == 0 or tex.len > 65536 or font_px <= 0) return null;
-    const tab = cache orelse return mathBoxQuery(tex, display, font_px, q);
-    const key = @intFromPtr(tex.ptr);
-    var h: usize = key ^ (tex.len *% 0x9E3779B97F4A7C15) ^ @as(usize, @as(u32, @bitCast(font_px)));
-    if (display) h ^= 0xA24BAED4963EE407;
-    const idx = h % MATH_BOX_CACHE_LEN;
-    const slot = tab[idx];
-    if (slot.hit and slot.tex_ptr == key and slot.tex_len == tex.len and slot.font_px == font_px and slot.display == display) {
-        return slot.box;
-    }
-    const got = mathBoxQuery(tex, display, font_px, q);
-    if (got) |box| {
-        tab[idx] = .{
-            .tex_ptr = key,
-            .tex_len = tex.len,
-            .font_px = font_px,
-            .display = display,
-            .box = box,
-            .hit = true,
-        };
-    }
-    return got;
+    const Impl = struct {
+        noinline fn call(t: []const u8, d: bool, px: f32, sf: ?MathSizeFn, c: ?*MathBoxCache, jb: ?*const JoinStore) ?MathBox {
+            const q = sf orelse return null;
+            if (t.len == 0 or t.len > 65536 or px <= 0) return null;
+            const key = @intFromPtr(t.ptr);
+            const in_join = if (jb) |j| (key -% @intFromPtr(&j.buf)) < j.buf.len else false;
+            const slot: ?*MathBoxCacheEntry = if (in_join) null else if (c) |tbl| blk: {
+                var h: usize = key ^ (t.len *% 0x9E3779B97F4A7C15) ^ @as(usize, @as(u32, @bitCast(px)));
+                if (d) h ^= 0xA24BAED4963EE407;
+                const s = &tbl[h % MATH_BOX_CACHE_LEN];
+                if (s.hit and s.tex_ptr == key and s.tex_len == t.len and s.font_px == px and s.display == d) {
+                    return s.box;
+                }
+                break :blk s;
+            } else null;
+            const got = mathBoxQuery(t, d, px, q);
+            if (got) |box| {
+                if (slot) |s| {
+                    s.* = .{
+                        .tex_ptr = key,
+                        .tex_len = t.len,
+                        .font_px = px,
+                        .display = d,
+                        .box = box,
+                        .hit = true,
+                    };
+                }
+            }
+            return got;
+        }
+    };
+    return Impl.call(tex, display, font_px, size_fn, cache, join_buf);
 }
 
 /// One raw FFI math-box query: the old mathBox body, uncached. Shared by
@@ -2193,7 +2214,7 @@ fn flowMathSpan(island: []const u8, display: bool, pen: *FlowPen, ctx: FlowCtx) 
         flowSpans(island, .{}, null, pen, ctx, false);
         return;
     };
-    const box = mathBoxCached(tex, display, ctx.font_size, ctx.math_size_fn, ctx.math_box_cache) orelse {
+    const box = mathBoxCached(tex, display, ctx.font_size, ctx.math_size_fn, ctx.math_box_cache, ctx.join_buf) orelse {
         // Typed-error mark (issue #377): the accent byte names the failure
         // position; untyped failures flow plainly as before.
         if (comptime !math_stub) {
@@ -2303,7 +2324,7 @@ fn mathBlockGeom(ux: *UnitCx, i: usize, base_x: f32, bw: f32) ?MathBlockGeom {
     if (ux.config.math_size_fn == null) return null;
     if (i >= ux.lines.len or ux.lines[i].block_type != .paragraph) return null;
     const blk = math_detect.displayBlock(ux.bytes, ux.lines, i) orelse return null;
-    const box = mathBoxCached(blk.tex, true, ux.config.base_font_size, ux.config.math_size_fn, ux.config.math_box_cache) orelse return null;
+    const box = mathBoxCached(blk.tex, true, ux.config.base_font_size, ux.config.math_size_fn, ux.config.math_box_cache, null) orelse return null;
     const fit = fitMathBox(box, bw);
     // Centered: the RTL mirror is identical (symmetric about the middle).
     return .{ .tex = blk.tex, .box = fit, .x = base_x + (bw - fit.w) / 2.0, .consumed = blk.close_idx - i + 1 };
@@ -2315,7 +2336,7 @@ fn mathBlockGeom(ux: *UnitCx, i: usize, base_x: f32, bw: f32) ?MathBlockGeom {
 /// break, so mid-paragraph display lines just work. Mid-line islands never
 /// reach this path: they stay in the text flow via flowMathSpan.
 fn flowMathDisplay(tex: []const u8, pen: *FlowPen, ctx: FlowCtx) bool {
-    const box = mathBoxCached(tex, true, ctx.font_size, ctx.math_size_fn, ctx.math_box_cache) orelse return false;
+    const box = mathBoxCached(tex, true, ctx.font_size, ctx.math_size_fn, ctx.math_box_cache, ctx.join_buf) orelse return false;
     if (if (ctx.rtl) pen.x < ctx.start_x + ctx.max_w else pen.x > ctx.start_x) {
         advanceRow(pen, ctx.line_h);
         pen.x = if (ctx.rtl) ctx.start_x + ctx.max_w else ctx.start_x;
@@ -3203,6 +3224,7 @@ fn flowCtxFor(ux: *UnitCx, tx: f32, tw: f32, font_size: f32, line_h: f32, color:
         .cmd_count = ux.cmd_count,
         .defs = ux.config.ref_defs,
         .entities = ux.config.entities,
+        .join_buf = ux.config.join_buf,
         .math_size_fn = ux.config.math_size_fn,
         .math_error_fn = ux.config.math_error_fn,
         .math_box_cache = ux.config.math_box_cache,
@@ -4740,16 +4762,20 @@ fn flowParaLineJoint(ux: *UnitCx, pen: *FlowPen, ctx: FlowCtx, k: usize, strip: 
             while (a.len > 0 and (a[a.len - 1] == ' ' or a[a.len - 1] == '\t')) : (a = a[0 .. a.len - 1]) {}
             var b = ux.bytes[ux.lines[nk].offset..][0..ux.lines[nk].len];
             while (b.len > 0 and (b[0] == ' ' or b[0] == '\t')) : (b = b[1..]) {}
+            const need = a.len + 1 + b.len;
             if (a.len > 0 and a[a.len - 1] == ']' and b.len > 0 and b[0] == '[' and
-                a.len + 1 + b.len <= jb.len)
+                jb.used <= jb.buf.len and need <= jb.buf.len - jb.used)
             {
-                @memcpy(jb[0..a.len], a);
-                jb[a.len] = ' ';
-                @memcpy(jb[a.len + 1 ..][0..b.len], b);
+                const dst = jb.buf[jb.used..][0..need];
+                jb.used += need;
+                @memcpy(dst[0..a.len], a);
+                dst[a.len] = ' ';
+                @memcpy(dst[a.len + 1 ..][0..b.len], b);
                 // Head lines flow without a leading soft space; followers
                 // take one exactly like the non-joint path.
                 if (strip) softSpace(pen, ctx, ux.config.base_font_size);
-                flowSourceLine(jb[0 .. a.len + 1 + b.len], false, false, false, pen, ctx);
+                flowSourceLine(dst, false, false, false, pen, ctx);
+                if (ux.commands_out.len == 0) jb.used -= need;
                 return nk + 1;
             }
         }
@@ -5153,7 +5179,7 @@ fn mathFenceGeom(
     if (!math_detect.isMathFenceToken(tok)) return null;
     // No empty-source guard: mathBox nulls it below.
     const tex = plugin_cache.fenceSource(bytes, lines, i);
-    const box = mathBoxCached(tex, true, config.base_font_size, config.math_size_fn, config.math_box_cache) orelse return null;
+    const box = mathBoxCached(tex, true, config.base_font_size, config.math_size_fn, config.math_box_cache, null) orelse return null;
     const fit = fitMathBox(box, content_width);
     return .{ .tex = tex, .box = fit, .x = content_x + (content_width - fit.w) / 2.0 };
 }
@@ -5327,12 +5353,13 @@ pub fn renderViewportCore(
         // their sites; this covers every store uniformly.)
         const rb_m: usize = if (unit_cx.config.ordered_markers) |st| st.count else 0;
         const rb_e: usize = if (unit_cx.config.entities) |st| st.count else 0;
+        const rb_j: usize = if (unit_cx.config.join_buf) |st| st.used else 0;
         const rb_c: usize = cmd_count;
         defer {
             var rb_text: bool = false;
             var rb_k: usize = rb_c;
             while (rb_k < cmd_count) : (rb_k += 1) {
-                if (commands_out[rb_k].kind == .text_run) {
+                if (commands_out[rb_k].kind == .text_run or commands_out[rb_k].kind == .math) {
                     rb_text = true;
                     break;
                 }
@@ -5340,6 +5367,7 @@ pub fn renderViewportCore(
             if (!rb_text) {
                 if (unit_cx.config.ordered_markers) |st| st.count = rb_m;
                 if (unit_cx.config.entities) |st| st.count = rb_e;
+                if (unit_cx.config.join_buf) |st| st.used = rb_j;
             }
         }
         // Early exit if past bottom of viewport
@@ -6228,6 +6256,7 @@ pub fn layoutViewport(
             // so its entity slot use is discarded: the render walk below
             // must start from the same store state as the exact walk.
             const rw_e: usize = if (config.entities) |st| st.count else 0;
+            const rw_j: usize = if (config.join_buf) |st| st.used else 0;
             while (k < cp.line_idx and k < lines.len) {
                 const u = refineLineHeight(bytes, lines, k, config, cw, cx);
                 y_skip += u.height;
@@ -6235,6 +6264,7 @@ pub fn layoutViewport(
                 k += @max(u.consumed, 1);
             }
             if (config.entities) |st| st.count = rw_e;
+            if (config.join_buf) |st| st.used = rw_j;
             i = s0;
             cur_y = cp.y - y_skip - config.scroll_y;
             next_block_id = cp.next_block_id -| @min(id_skip, cp.next_block_id);
@@ -7696,7 +7726,7 @@ test "scroll: checkpoint deep seeks match exact layout across all block types" {
     var cp_count: usize = 0;
     var markers = OrderedMarkerStore{};
     var entities = EntityStore{};
-    var join_buf: [JOIN_BUF_LEN]u8 = undefined;
+    var join_buf = JoinStore{};
     const base_cfg = ViewportConfig{
         .window_width = 1000.0,
         .window_height = 750.0,
@@ -7715,6 +7745,7 @@ test "scroll: checkpoint deep seeks match exact layout across all block types" {
     while (off <= doc_h) : (off += 53.0) {
         markers.reset();
         entities.reset();
+        join_buf.reset();
         const n_plain = layoutViewport(mem, lines, &.{
             .window_width = 1000.0,
             .window_height = 750.0,
@@ -7725,6 +7756,7 @@ test "scroll: checkpoint deep seeks match exact layout across all block types" {
         }, &cmds_plain);
         markers.reset();
         entities.reset();
+        join_buf.reset();
         const n_seek = layoutViewport(mem, lines, &.{
             .window_width = 1000.0,
             .window_height = 750.0,
@@ -7840,7 +7872,7 @@ test "scroll: scrolled frames land on exact document positions (absolute)" {
     var cp_count: usize = 0;
     var markers = OrderedMarkerStore{};
     var entities = EntityStore{};
-    var join_buf: [JOIN_BUF_LEN]u8 = undefined;
+    var join_buf = JoinStore{};
     const base_cfg = ViewportConfig{
         .window_width = 1000.0,
         .window_height = 750.0,
@@ -7856,6 +7888,7 @@ test "scroll: scrolled frames land on exact document positions (absolute)" {
     var full_cmds: [8192]DrawCommand = undefined;
     markers.reset();
     entities.reset();
+    join_buf.reset();
     const full_n = layoutViewport(mem, lines, &.{
         .window_width = 1000.0,
         .window_height = doc_h + 200.0,
@@ -7900,6 +7933,7 @@ test "scroll: scrolled frames land on exact document positions (absolute)" {
         const off = doc_h * @as(f32, @floatFromInt(oi)) / 11.0;
         markers.reset();
         entities.reset();
+        join_buf.reset();
         const n = layoutViewport(mem, lines, &.{
             .window_width = 1000.0,
             .window_height = 750.0,
@@ -7962,7 +7996,7 @@ test "scroll: entity-dense deep seeks match exact layout" {
     var cp_count: usize = 0;
     var markers = OrderedMarkerStore{};
     var entities = EntityStore{};
-    var join_buf: [JOIN_BUF_LEN]u8 = undefined;
+    var join_buf = JoinStore{};
     const base_cfg = ViewportConfig{
         .window_width = 1000.0,
         .window_height = 750.0,
@@ -7980,6 +8014,7 @@ test "scroll: entity-dense deep seeks match exact layout" {
     const off: f32 = doc_h * 0.75;
     markers.reset();
     entities.reset();
+    join_buf.reset();
     const n_plain = layoutViewport(mem, lines, &.{
         .window_width = 1000.0,
         .window_height = 750.0,
@@ -7990,6 +8025,7 @@ test "scroll: entity-dense deep seeks match exact layout" {
     }, &cmds_plain);
     markers.reset();
     entities.reset();
+    join_buf.reset();
     const n_seek = layoutViewport(mem, lines, &.{
         .window_width = 1000.0,
         .window_height = 750.0,
@@ -11006,9 +11042,9 @@ test "energy #385: math-box memo matches direct query, skips repeat FFI" {
     var cache: MathBoxCache = undefined;
     mathBoxCacheReset(&cache);
     Calls.n = 0;
-    const a = mathBoxCached(tex, true, 17.0, Calls.size, &cache) orelse return error.MissExpected;
+    const a = mathBoxCached(tex, true, 17.0, Calls.size, &cache, null) orelse return error.MissExpected;
     try std.testing.expectEqual(@as(u32, 1), Calls.n);
-    const b = mathBoxCached(tex, true, 17.0, Calls.size, &cache) orelse return error.MissExpected;
+    const b = mathBoxCached(tex, true, 17.0, Calls.size, &cache, null) orelse return error.MissExpected;
     // Hit: no second FFI call, bitwise-identical box.
     try std.testing.expectEqual(@as(u32, 1), Calls.n);
     try std.testing.expectEqual(a.w, b.w);
@@ -11020,12 +11056,12 @@ test "energy #385: math-box memo matches direct query, skips repeat FFI" {
     try std.testing.expectEqual(a.above, d.above);
     try std.testing.expectEqual(a.below, d.below);
     // Different px re-queries (key includes font size).
-    _ = mathBoxCached(tex, true, 20.0, Calls.size, &cache);
+    _ = mathBoxCached(tex, true, 20.0, Calls.size, &cache, null);
     try std.testing.expectEqual(@as(u32, 3), Calls.n);
     // Null cache is the old direct path.
     Calls.n = 0;
-    _ = mathBoxCached(tex, true, 17.0, Calls.size, null);
-    _ = mathBoxCached(tex, true, 17.0, Calls.size, null);
+    _ = mathBoxCached(tex, true, 17.0, Calls.size, null, null);
+    _ = mathBoxCached(tex, true, 17.0, Calls.size, null, null);
     try std.testing.expectEqual(@as(u32, 2), Calls.n);
 }
 
@@ -11048,8 +11084,8 @@ test "energy #385: math-box memo does not latch refusals" {
     var cache: MathBoxCache = undefined;
     mathBoxCacheReset(&cache);
     Calls.n = 0;
-    try std.testing.expect(mathBoxCached("bad", true, 17.0, Calls.size, &cache) == null);
-    try std.testing.expect(mathBoxCached("bad", true, 17.0, Calls.size, &cache) == null);
+    try std.testing.expect(mathBoxCached("bad", true, 17.0, Calls.size, &cache, null) == null);
+    try std.testing.expect(mathBoxCached("bad", true, 17.0, Calls.size, &cache, null) == null);
     try std.testing.expectEqual(@as(u32, 2), Calls.n);
 }
 
@@ -11319,19 +11355,97 @@ test "math-box memo preserves typed error offsets across warm frames" {
     mathBoxCacheReset(&cache);
     Mock.queries = 0;
     // Cold frame: both invalid formulas query and report their distinct offsets.
-    try std.testing.expect(mathBoxCached(f1, false, 17.0, Mock.size, &cache) == null);
+    try std.testing.expect(mathBoxCached(f1, false, 17.0, Mock.size, &cache, null) == null);
     const e1_cold = mathErrorOffset(f1, false, Mock.err);
-    try std.testing.expect(mathBoxCached(f2, false, 17.0, Mock.size, &cache) == null);
+    try std.testing.expect(mathBoxCached(f2, false, 17.0, Mock.size, &cache, null) == null);
     const e2_cold = mathErrorOffset(f2, false, Mock.err);
     try std.testing.expectEqual(@as(?u32, 1), e1_cold);
     try std.testing.expectEqual(@as(?u32, 2), e2_cold);
     try std.testing.expectEqual(@as(u32, 2), Mock.queries);
     // Warm frame: refusals are not latched, so f1 re-queries and still gets offset 1!
-    try std.testing.expect(mathBoxCached(f1, false, 17.0, Mock.size, &cache) == null);
+    try std.testing.expect(mathBoxCached(f1, false, 17.0, Mock.size, &cache, null) == null);
     const e1_warm = mathErrorOffset(f1, false, Mock.err);
-    try std.testing.expect(mathBoxCached(f2, false, 17.0, Mock.size, &cache) == null);
+    try std.testing.expect(mathBoxCached(f2, false, 17.0, Mock.size, &cache, null) == null);
     const e2_warm = mathErrorOffset(f2, false, Mock.err);
     try std.testing.expectEqual(@as(?u32, 1), e1_warm);
     try std.testing.expectEqual(@as(?u32, 2), e2_warm);
     try std.testing.expectEqual(@as(u32, 4), Mock.queries);
+}
+
+test "join_store: two cross-line reference joints in one viewport stay distinct" {
+    const doc =
+        \\First [Alpha]
+        \\[1]
+        \\
+        \\Second [Beta]
+        \\[2]
+        \\
+        \\[1]: https://example.com/one
+        \\[2]: https://example.com/two
+        \\
+    ;
+    var lines_buf: [32]simd.Line = undefined;
+    var in_fence: simd.FenceState = .{};
+    const line_count = simd.scanLines(doc, &lines_buf, &in_fence);
+    const lines = lines_buf[0..line_count];
+    var defs: [8]simd.RefDef = undefined;
+    const def_count = simd.scanRefDefs(doc, lines, &defs);
+    var join_store = JoinStore{};
+    var cmds: [256]DrawCommand = undefined;
+    const n = layoutViewport(doc, lines, &.{
+        .window_width = 1000.0,
+        .window_height = 800.0,
+        .scroll_y = 0.0,
+        .ref_defs = defs[0..def_count],
+        .join_buf = &join_store,
+    }, &cmds);
+    var saw_first = false;
+    var saw_second = false;
+    var saw_link1 = false;
+    var saw_link2 = false;
+    for (cmds[0..n]) |c| {
+        if (c.kind == .text_run) {
+            if (std.mem.eql(u8, c.text, "First")) saw_first = true;
+            if (std.mem.eql(u8, c.text, "Second")) saw_second = true;
+            if (c.style.link and std.mem.eql(u8, c.text, "1")) saw_link1 = true;
+            if (c.style.link and std.mem.eql(u8, c.text, "2")) saw_link2 = true;
+        }
+    }
+    try std.testing.expect(saw_first);
+    try std.testing.expect(saw_second);
+    try std.testing.expect(saw_link1);
+    try std.testing.expect(saw_link2);
+    try std.testing.expect(join_store.used > 0);
+}
+
+test "join_store: mathBoxCached bypasses cache for slices inside JoinStore" {
+    if (comptime core_options.plugin_stub) return;
+    const Calls = struct {
+        var n: u32 = 0;
+        fn size(tex: [*]const u8, len: c_int, display: c_int, px: f32, w: *f32, ab: *f32, bl: *f32) callconv(.c) c_int {
+            _ = tex;
+            _ = display;
+            n += 1;
+            w.* = @as(f32, @floatFromInt(len)) * px * 0.5 + @as(f32, @floatFromInt(n));
+            ab.* = px * 0.8;
+            bl.* = px * 0.2;
+            return 0;
+        }
+    };
+    var cache: MathBoxCache = undefined;
+    mathBoxCacheReset(&cache);
+    var join_store = JoinStore{};
+    @memcpy(join_store.buf[0..3], "x+y");
+    const tmp_tex: []const u8 = join_store.buf[0..3];
+    Calls.n = 0;
+    const a = mathBoxCached(tmp_tex, false, 17.0, Calls.size, &cache, &join_store) orelse return error.MissExpected;
+    const b = mathBoxCached(tmp_tex, false, 17.0, Calls.size, &cache, &join_store) orelse return error.MissExpected;
+    // Temporary join-arena slice must bypass the cache both times (no aliasing).
+    try std.testing.expectEqual(@as(u32, 2), Calls.n);
+    try std.testing.expect(a.w != b.w);
+    // Stable slice outside JoinStore still hits the cache.
+    const stable = "a+b";
+    _ = mathBoxCached(stable, false, 17.0, Calls.size, &cache, &join_store) orelse return error.MissExpected;
+    _ = mathBoxCached(stable, false, 17.0, Calls.size, &cache, &join_store) orelse return error.MissExpected;
+    try std.testing.expectEqual(@as(u32, 3), Calls.n);
 }

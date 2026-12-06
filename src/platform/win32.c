@@ -2174,7 +2174,7 @@ static int g_wic_init_tried = 0;
 static IWICImagingFactory* wic_ensure(void) {
     if (g_wic_factory || g_wic_init_tried) return g_wic_factory;
     g_wic_init_tried = 1;
-    HMODULE ole = LoadLibraryW(L"ole32.dll");
+    HMODULE ole = LoadLibraryExW(L"ole32.dll", NULL, 0x00000800); // LOAD_LIBRARY_SEARCH_SYSTEM32
     if (!ole) return NULL;
     PfnCoInitializeEx pInit = (PfnCoInitializeEx)(void*)GetProcAddress(ole, "CoInitializeEx");
     PfnCoCreateInstance pCreate = (PfnCoCreateInstance)(void*)GetProcAddress(ole, "CoCreateInstance");
@@ -2479,6 +2479,8 @@ static void parse_svg_dims(const WCHAR* wpath, int* out_w, int* out_h) {
                 }
             }
             if (w >= 1.0f && h >= 1.0f) {
+                if (w > 4096.0f) w = 4096.0f;
+                if (h > 4096.0f) h = 4096.0f;
                 iw = (int)(w + 0.5f);
                 ih = (int)(h + 0.5f);
             }
@@ -2507,8 +2509,8 @@ static int g_d2d_init_tried = 0;
 static void* d2d_ensure(void) {
     if (g_d2d_factory || g_d2d_init_tried) return g_d2d_factory;
     g_d2d_init_tried = 1;
-    HMODULE d2d = LoadLibraryW(L"d2d1.dll");
-    HMODULE shl = LoadLibraryW(L"shlwapi.dll");
+    HMODULE d2d = LoadLibraryExW(L"d2d1.dll", NULL, 0x00000800); // LOAD_LIBRARY_SEARCH_SYSTEM32
+    HMODULE shl = LoadLibraryExW(L"shlwapi.dll", NULL, 0x00000800);
     if (!d2d || !shl) return NULL;
     PfnD2D1CreateFactory pD2d = (PfnD2D1CreateFactory)(void*)GetProcAddress(d2d, "D2D1CreateFactory");
     g_sh_stream = (PfnSHCreateStreamOnFileEx)(void*)GetProcAddress(shl, "SHCreateStreamOnFileEx");
@@ -3985,6 +3987,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 static void enable_per_monitor_dpi(void) {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32) {
+        typedef BOOL (WINAPI *PfnSetDefaultDllDirs)(DWORD);
+        PfnSetDefaultDllDirs pDll = (PfnSetDefaultDllDirs)(void*)GetProcAddress(k32, "SetDefaultDllDirectories");
+        if (pDll) pDll(0x00001000); // LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    }
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {
         typedef BOOL (WINAPI *PfnSetDpiCtx)(HANDLE);
@@ -4544,22 +4552,27 @@ static char plugin_hist_out[PLUGIN_HIST][512];
 static char plugin_hist_ok[PLUGIN_HIST];
 static int plugin_hist_pos = 0;
 static __attribute__((noinline)) void plugin_copy512(char dst[512], const char* src) {
-    size_t n = strlen(src);
-    if (n > 511) n = 511;
-    memcpy(dst, src, n);
-    dst[n] = '\0';
+    strncpy(dst, src, 511);
+    dst[511] = '\0';
 }
-static __attribute__((noinline)) void plugin_hist_record(const char* outfile, int ok) {
-    plugin_copy512(plugin_hist_out[plugin_hist_pos], outfile);
-    plugin_hist_ok[plugin_hist_pos] = (char)ok;
-    plugin_hist_pos = (plugin_hist_pos + 1) % PLUGIN_HIST;
-}
-int pluginOutcomeFor(const char* outfile) {
+static __attribute__((noinline)) int plugin_hist_find(const char* outfile) {
     if (!outfile || !*outfile) return -1;
     for (int i = 0; i < PLUGIN_HIST; i++)
-        if (strcmp(plugin_hist_out[i], outfile) == 0)
-            return plugin_hist_ok[i];
+        if (strcmp(plugin_hist_out[i], outfile) == 0) return i;
     return -1;
+}
+static void plugin_hist_record(const char* outfile, int ok) {
+    int i = plugin_hist_find(outfile);
+    if (i < 0) {
+        i = plugin_hist_pos;
+        plugin_copy512(plugin_hist_out[i], outfile);
+        plugin_hist_pos = (i + 1) & (PLUGIN_HIST - 1);
+    }
+    plugin_hist_ok[i] = (char)ok;
+}
+int pluginOutcomeFor(const char* outfile) {
+    int i = plugin_hist_find(outfile);
+    return i < 0 ? -1 : plugin_hist_ok[i];
 }
 static WCHAR plugin_wtmp[2048];
 static __attribute__((noinline)) int plugin_to_wide(const char* s, WCHAR* out, int cap) {
@@ -4568,46 +4581,37 @@ static __attribute__((noinline)) int plugin_to_wide(const char* s, WCHAR* out, i
     out[n] = 0;
     return n;
 }
-static __attribute__((noinline)) int plugin_out_fresh(const char* path, unsigned long long start_ft) {
+static int plugin_out_fresh(const char* path, unsigned long long start_ft) {
     if (!plugin_to_wide(path, plugin_wtmp, 2048)) return 0;
     WIN32_FILE_ATTRIBUTE_DATA ad;
     if (!GetFileAttributesExW(plugin_wtmp, GetFileExInfoStandard, &ad)) return 0;
     if ((ad.nFileSizeHigh | ad.nFileSizeLow) == 0) return 0;
-    unsigned long long mt = ((unsigned long long)ad.ftLastWriteTime.dwHighDateTime << 32) |
-                            (unsigned long long)ad.ftLastWriteTime.dwLowDateTime;
+    unsigned long long mt;
+    memcpy(&mt, &ad.ftLastWriteTime, 8);
     return mt >= start_ft;
 }
-static __attribute__((noinline)) void plugin_unlink(const char* path) {
+static void plugin_unlink(const char* path) {
     if (plugin_to_wide(path, plugin_wtmp, 2048)) DeleteFileW(plugin_wtmp);
 }
 // Resolve the renderer the way CreateProcess needs it: absolute paths pass
 // through; bare names (the `true` test double, real tools on PATH) resolve
 // via SearchPathW. Returns length in WCHARs or 0.
-static __attribute__((noinline)) int plugin_resolve_renderer(const char* renderer, WCHAR* out, int cap) {
+static int plugin_resolve_renderer(const char* renderer, WCHAR* out, int cap) {
     if (strchr(renderer, '/') || strchr(renderer, '\\'))
         return plugin_to_wide(renderer, out, cap);
-    int nn = utf8_to_wide(renderer, (int)strlen(renderer), plugin_wtmp, 511);
-    if (nn <= 0) return 0;
-    plugin_wtmp[nn] = 0;
+    if (!plugin_to_wide(renderer, plugin_wtmp, 512)) return 0;
     DWORD n = SearchPathW(NULL, plugin_wtmp, L".exe", (DWORD)(cap - 1), out, NULL);
     return (n > 0 && n < (DWORD)cap) ? (int)n : 0;
 }
 int launchPluginRender(const char* renderer, const char* srcfile, const char* outfile) {
     const char* chk[3] = { renderer, srcfile, outfile };
-    for (int i = 0; i < 3; i++)
-        if (!chk[i] || !*chk[i]) return -1;
-    if (strlen(srcfile) >= 512 || strlen(outfile) >= 512) {
-        fputs("read: plugin render path too long\n", stderr);
-        return -1;
-    }
-    int slot = -1;
-    for (int i = 0; i < PLUGIN_MAX_INFLIGHT; i++)
-        if (plugin_proc[i] == NULL) { slot = i; break; }
-    if (slot < 0) return 0;
-    // Embedded quotes in the renderer name or paths are refused (same
-    // hostile-path stance as the shim writers upstream).
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 3; i++) {
+        if (!chk[i] || !*chk[i] || (i > 0 && strlen(chk[i]) >= 512)) return -1;
         if (strchr(chk[i], '"')) goto fail;
+    }
+    int slot = 0;
+    while (slot < PLUGIN_MAX_INFLIGHT && plugin_proc[slot]) slot++;
+    if (slot == PLUGIN_MAX_INFLIGHT) return 0;
     static WCHAR rexe[1024], wsrc[2048], wout[2048], cmd[5200];
     if (plugin_resolve_renderer(renderer, rexe, 1024) <= 0) goto fail;
     if (!plugin_to_wide(srcfile, wsrc, 2048) || !plugin_to_wide(outfile, wout, 2048)) return -1;
@@ -4615,25 +4619,31 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
     cmd[5199] = 0;
     FILETIME now;
     GetSystemTimeAsFileTime(&now);
-    unsigned long long start = ((unsigned long long)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    unsigned long long start;
+    memcpy(&start, &now, 8);
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    // Quiet spawn: stdin/stdout/stderr to one inheritable NUL handle (same
+    // Quiet spawn: stdin/stdout/stderr to 3 distinct inheritable NUL handles (same
     // --dump-* purity rule as the posix_spawn /dev/null redirections on macOS).
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    HANDLE hnul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              &sa, OPEN_EXISTING, 0, NULL);
-    if (hnul == INVALID_HANDLE_VALUE) hnul = NULL;
-    si.hStdInput = si.hStdOutput = si.hStdError = hnul;
-    memset(&pi, 0, sizeof(pi));
+    HANDLE sh[3];
+    for (int i = 0; i < 3; i++) {
+        HANDLE h = CreateFileW(L"NUL", i ? GENERIC_WRITE : GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, 0, NULL);
+        sh[i] = (h == INVALID_HANDLE_VALUE) ? NULL : h;
+    }
+    si.hStdInput = sh[0];
+    si.hStdOutput = sh[1];
+    si.hStdError = sh[2];
     BOOL ok = CreateProcessW(rexe, cmd, NULL, NULL, TRUE,
                              CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
                              NULL, NULL, &si, &pi);
-    if (hnul) CloseHandle(hnul);
+    for (int i = 0; i < 3; i++)
+        if (sh[i]) CloseHandle(sh[i]);
     if (!ok) goto fail;
     CloseHandle(pi.hThread);
     plugin_proc[slot] = pi.hProcess;
@@ -4641,6 +4651,8 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
     plugin_start_ms[slot] = GetTickCount64();
     plugin_copy512(plugin_src[slot], srcfile);
     plugin_copy512(plugin_out[slot], outfile);
+    int k = plugin_hist_find(outfile);
+    if (k >= 0) plugin_hist_out[k][0] = '\0';
     return 1;
 fail:
     fprintf(stderr, "read: plugin render launch failed: %s\n", renderer);
@@ -4652,19 +4664,17 @@ int pollPluginCompletions(void) {
     for (int i = 0; i < PLUGIN_MAX_INFLIGHT; i++) {
         HANDLE h = plugin_proc[i];
         if (!h) continue;
-        int timed_out = 0;
+        DWORD code = 1;
         if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) {
             if (now_ms - plugin_start_ms[i] < 30000ULL) continue;
             TerminateProcess(h, 1);
             WaitForSingleObject(h, 100);
-            timed_out = 1;
+        } else {
+            GetExitCodeProcess(h, &code);
         }
-        DWORD code = 1;
-        if (!timed_out) GetExitCodeProcess(h, &code);
         CloseHandle(h);
         plugin_proc[i] = NULL;
-        int ok = !timed_out && (code == 0) &&
-            plugin_out_fresh(plugin_out[i], plugin_start_ft[i]);
+        int ok = (code == 0) && plugin_out_fresh(plugin_out[i], plugin_start_ft[i]);
         if (!ok) fprintf(stderr, "read: plugin render failed out=%s\n", plugin_out[i]);
         plugin_hist_record(plugin_out[i], ok);
         drained++;

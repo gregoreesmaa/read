@@ -167,8 +167,8 @@ static struct {
 } z;
 
 #ifdef TEST_HOOKS
-static int zatex_adopt_w(const WCHAR *path) {
-    HMODULE m = LoadLibraryW(path);
+static int zatex_adopt_w(const WCHAR *path, DWORD flags) {
+    HMODULE m = LoadLibraryExW(path, NULL, flags);
     if (!m) return 0;
     ZatexLayoutFn fn = (ZatexLayoutFn)GetProcAddress(m, "zatex_layout_utf8");
     if (!fn) {
@@ -187,7 +187,7 @@ static int zatex_adopt_w(const WCHAR *path) {
 static int zatex_adopt_env(const WCHAR *var) {
     static WCHAR buf[1024];
     DWORD n = GetEnvironmentVariableW(var, buf, 1023);
-    return (n - 1u < 1022u) ? zatex_adopt_w(buf) : 0;
+    return (n - 1u < 1022u) ? zatex_adopt_w(buf, 0) : 0;
 }
 
 // Engine search order: %READ_ZATEX_LIB% (CI/test, absolute path from the
@@ -197,11 +197,11 @@ static void zatex_try_load(void) {
     z.tried_load = 1;
     if (zatex_adopt_env(L"ZATEX_TEST_DYLIB")) return;
     if (zatex_adopt_env(L"READ_ZATEX_LIB")) return;
-    (void)zatex_adopt_w(L"zatex.dll");
+    (void)zatex_adopt_w(L"zatex.dll", 0x00000200 | 0x00000800); // LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
 }
 #else
-static __attribute__((noinline)) void zatex_adopt_w(const WCHAR *path) {
-    HMODULE m = LoadLibraryW(path);
+static __attribute__((noinline)) void zatex_adopt_w(const WCHAR *path, DWORD flags) {
+    HMODULE m = LoadLibraryExW(path, NULL, flags);
     if (!m) return;
     z.layout_ex = (ZatexLayoutExFn)GetProcAddress(m, "zatex_layout_utf8_ex");
     if (!z.layout_ex) FreeLibrary(m);
@@ -212,8 +212,8 @@ static void zatex_try_load(void) {
     z.tried_load = 1;
     static WCHAR buf[1024];
     DWORD n = GetEnvironmentVariableW(L"READ_ZATEX_LIB", buf, 1023);
-    if (n - 1u < 1022u) zatex_adopt_w(buf);
-    if (!z.layout_ex) zatex_adopt_w(L"zatex.dll");
+    if (n - 1u < 1022u) zatex_adopt_w(buf, 0);
+    if (!z.layout_ex) zatex_adopt_w(L"zatex.dll", 0x00000200 | 0x00000800); // LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
 }
 #endif
 
@@ -283,7 +283,7 @@ static uint16_t zatex_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
     return 0;
 }
 
-static HFONT zatex_make_font(int px, const WCHAR *name) {
+static __attribute__((noinline)) HFONT zatex_make_font(int px, const WCHAR *name) {
     static LOGFONTW lf = { .lfWeight = FW_NORMAL, .lfCharSet = DEFAULT_CHARSET, .lfQuality = CLEARTYPE_NATURAL_QUALITY };
     lf.lfHeight = -px;
     lstrcpynW(lf.lfFaceName, name, LF_FACESIZE);
@@ -306,9 +306,7 @@ static int zatex_ensure_face(void) {
         if (!f) continue;
         HFONT old = (HFONT)SelectObject(dc, f);
         WCHAR actual[LF_FACESIZE];
-        actual[0] = 0;
-        GetTextFaceW(dc, LF_FACESIZE, actual);
-        if (_wcsicmp(actual, cands[k]) == 0)
+        if (GetTextFaceW(dc, LF_FACESIZE, actual) && _wcsicmp(actual, cands[k]) == 0)
             zatex_load_cmap_f12(dc);
         SelectObject(dc, old);
         if (zatex_glyph_id(NULL, 0, 0x2215)) {
@@ -436,7 +434,7 @@ static int zatex_layout_once(const char *tex, int tex_len, int display) {
         }
         return ZATEX_UNAVAILABLE;
     }
-    for (size_t i = 0; i < sizeof(*out) / 8; i++) ((volatile uint64_t *)out)[i] = 0;
+    memset(out, 0, sizeof(*out));
     int32_t rc = z.layout_ex(tex, (size_t)tex_len, display != 0, &zatex_metrics,
                              zatex_runs_x, ZATEX_RUNS_CAP, ZATEX_RUN_SIZE_CUR,
                              zatex_rules, ZATEX_RULES_CAP,

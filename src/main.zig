@@ -78,7 +78,7 @@ var g_markers: layout.OrderedMarkerStore = .{};
 // Caller-owned scratch for decoded entities, reset per frame.
 var g_entities: layout.EntityStore = .{};
 // Cross-line reference joint scratch (frame-lived borrows like markers).
-var g_joinbuf: [layout.JOIN_BUF_LEN]u8 = undefined;
+var g_joinbuf: layout.JoinStore = .{};
 // Reference definitions scanned once per document load (cold path).
 var g_refdefs: [simd.MAX_REF_DEFS]simd.RefDef = undefined;
 var g_refdef_count: usize = 0;
@@ -858,33 +858,46 @@ fn pluginLaunchProbe(r: usize) void {
 /// each fence's source bytes to its `src-<hex>.txt` sidecar first (owned by
 /// the launcher from a 1 return until reap). A rejected launch (0) stops
 /// the sweep for this pass; a failed one (-1) marks that job failed.
-fn pluginLaunchQueued() void {
+noinline fn pluginLaunchQueued() void {
     var i: usize = 0;
-    while (i < g_plugin_count and g_plugin_inflight < PLUGIN_INFLIGHT_MAX) : (i += 1) {
-        if (g_plugin_jobs[i].state != .queued or g_plugin_launched[i]) continue;
-        const r: usize = @intFromEnum(g_plugin_jobs[i].renderer);
+    outer: while (i < g_plugin_count) : (i += 1) {
+        const job = &g_plugin_jobs[i];
+        if (job.state != .queued or g_plugin_launched[i]) continue;
+        const r: usize = @intFromEnum(job.renderer);
         // Verdict true implies the probe wrote this renderer's shim, but
         // never launch through an unwritten entry point.
         if (r >= PLUGIN_RENDERER_COUNT or g_plugin_probe[r] != true) continue;
+        // Deduplicate concurrent identical fences: piggyback on an earlier
+        // job with the same (renderer, hash) instead of spawning a duplicate
+        // child that would race on the shared sidecar/cache PNG.
+        for (g_plugin_jobs[0..i]) |prev| {
+            if (prev.renderer == job.renderer and prev.hash == job.hash and
+                (prev.state == .rendering or prev.state == .ready or prev.state == .failed))
+            {
+                job.state = prev.state;
+                continue :outer;
+            }
+        }
+        if (g_plugin_inflight >= PLUGIN_INFLIGHT_MAX) continue;
         if (g_plugin_shim_render_len[r] == 0 or g_plugin_dir_lens[r] == 0) continue;
         const dir = g_plugin_dir_bufs[r][0..g_plugin_dir_lens[r]];
-        var staging: [512:0]u8 = [_:0]u8{0} ** 512;
-        const src = pluginSidecarPath(dir, g_plugin_jobs[i].hash, staging[0..511]) orelse {
-            g_plugin_jobs[i].state = .failed;
+        var staging: [512:0]u8 = undefined;
+        const src = pluginSidecarPath(dir, job.hash, staging[0..511]) orelse {
+            job.state = .failed;
             continue;
         };
         staging[src.len] = 0;
         const src_z: [*:0]const u8 = @ptrCast(&staging[0]);
-        const bytes = plugin_cache.fenceSource(g_app.bytes, g_app.lines[0..g_app.line_count], g_plugin_jobs[i].fence_line);
+        const bytes = plugin_cache.fenceSource(g_app.bytes, g_app.lines[0..g_app.line_count], job.fence_line);
         if (!pluginWriteFile(src_z, bytes)) {
-            g_plugin_jobs[i].state = .failed;
+            job.state = .failed;
             continue;
         }
         const out_z: [*:0]const u8 = @ptrCast(&g_plugin_path_bufs[i][0]);
         const shim_z: [*:0]const u8 = @ptrCast(&g_plugin_shim_render[r][0]);
         const rc = bridge.launchPluginRender(shim_z, src_z, out_z);
         if (rc == 1) {
-            g_plugin_jobs[i].state = .rendering;
+            job.state = .rendering;
             g_plugin_launched[i] = true;
             g_plugin_inflight += 1;
         } else {
@@ -893,7 +906,7 @@ fn pluginLaunchQueued() void {
             // what a 1 return took over).
             deletePathZ(src_z);
             if (rc == 0) break;
-            g_plugin_jobs[i].state = .failed;
+            job.state = .failed;
         }
     }
     if (g_plugin_inflight > 0) bridge.platform_smooth_kick();
@@ -926,6 +939,15 @@ fn pluginProbeAndLaunch() void {
 /// outfiles are content-addressed and never reused within a session),
 /// launch the next queued FIFO, and reconverge metrics plus repaint on any
 /// flip. Returns true when anything resolved (the tick holds one frame).
+fn pluginPropagateSiblings(i: usize, final_state: plugin_cache.JobState) void {
+    const src = g_plugin_jobs[i];
+    for (g_plugin_jobs[0..g_plugin_count], g_plugin_launched[0..g_plugin_count]) |*job, launched| {
+        if (!launched and job.state == .rendering and job.renderer == src.renderer and job.hash == src.hash) {
+            job.state = final_state;
+        }
+    }
+}
+
 fn pluginPollAndAdvance() bool {
     if (g_plugin_inflight +| g_plugin_orphans == 0) return false;
     const drained = bridge.pollPluginCompletions();
@@ -953,12 +975,13 @@ fn pluginPollAndAdvance() bool {
         g_plugin_launched[i] = false;
         g_plugin_inflight -= 1;
         resolved += 1;
-        g_plugin_jobs[i].state = if (oc == 1) .ready else .failed;
+        const final_state: plugin_cache.JobState = if (oc == 1) .ready else .failed;
+        g_plugin_jobs[i].state = final_state;
+        pluginPropagateSiblings(i, final_state);
     }
     // Untracked reaps belong to orphans from a previous document: absorb
     // them so polling parks again.
-    const orphans_open: i32 = @as(i32, g_plugin_orphans) - @max(@as(i32, drained) - @as(i32, resolved), 0);
-    g_plugin_orphans = @intCast(@max(orphans_open, 0));
+    if (drained > resolved) g_plugin_orphans -|= @intCast(@min(drained - resolved, 255));
     pluginProbeAndLaunch();
     if (resolved > 0) {
         // Batch the whole drain's flips into one re-measure (issue #386:
@@ -1559,6 +1582,8 @@ fn bytesPerScreenHint(bytes: []const u8) usize {
 }
 
 fn updateDocumentMetrics() void {
+    g_entities.reset();
+    g_joinbuf.reset();
     var vp_config = layout.ViewportConfig{
         .window_width = g_app.window_width,
         .window_height = g_app.window_height,
@@ -1720,6 +1745,9 @@ fn resolveDocPath(rel: []const u8, out: []u8) ?[]const u8 {
 
 /// Document y of the heading targeted by `#fragment` (null = missing).
 fn anchorTargetY(frag: []const u8) ?f32 {
+    invalidateScrollCache();
+    g_entities.reset();
+    g_joinbuf.reset();
     var vp_config = layout.ViewportConfig{
         .window_width = g_app.window_width,
         .window_height = g_app.window_height,
@@ -1947,6 +1975,9 @@ fn applyFindQuery(raw: []const u8) void {
 /// the metrics pass uses, so cycling lands precisely even for wrapped
 /// lines and tall blocks. Cold path (per cycle/Enter press only).
 fn findMatchY(offset: usize) ?f32 {
+    invalidateScrollCache();
+    g_entities.reset();
+    g_joinbuf.reset();
     var vp_config = layout.ViewportConfig{
         .window_width = g_app.window_width,
         .window_height = g_app.window_height,
@@ -2143,6 +2174,9 @@ var g_outline_arena: [512 * layout.OUTLINE_TEXT_MAX]u8 = undefined;
 /// the native picker. Jumps reuse on_scroll_to (exact y, no slug roundtrip,
 /// so duplicate headings land precisely). Cold path: zero heap.
 fn onOutlineOpen() callconv(.c) void {
+    invalidateScrollCache();
+    g_entities.reset();
+    g_joinbuf.reset();
     var measure_cfg = measureConfig();
     const n = layout.collectHeadings(
         g_app.bytes,
@@ -2333,8 +2367,6 @@ fn onDraw(w: c_int, h: c_int) callconv(.c) void {
     const has_pending = bridge.platform_get_pending_damage(&pdx, &pdy, &pdw, &pdh) != 0;
     const dmg = damage.Damage.fromPending(has_pending, pdx, pdy, pdw, pdh, g_app.window_width, g_app.window_height);
 
-    g_markers.reset();
-    g_entities.reset();
     // Per-frame memo resets (issue #385): the find floor and the visited
     // latch are keyed by this frame's command stream — a new draw starts
     // both cold, exactly like the old per-run searches/probes.
@@ -2379,6 +2411,9 @@ fn onDraw(w: c_int, h: c_int) callconv(.c) void {
     if (reused) |n| {
         cmd_count = n;
     } else {
+        g_markers.reset();
+        g_entities.reset();
+        g_joinbuf.reset();
         cmd_count = layout.layoutViewport(
             g_app.bytes,
             g_app.lines[0..g_app.line_count],
@@ -5489,4 +5524,53 @@ test "onLink external scheme allowlist: http(s) and mailto only" {
     try std.testing.expect(!isAllowedExternalUrl("\\\\server\\share\\file.exe"));
     try std.testing.expect(!isAllowedExternalUrl("image.png"));
     try std.testing.expect(!isAllowedExternalUrl(""));
+}
+
+test "plugin dedup: identical concurrent fences piggyback and propagate outcome" {
+    const t = std.testing;
+    const s_jobs = g_plugin_jobs;
+    const s_count = g_plugin_count;
+    const s_launched = g_plugin_launched;
+    const s_inflight = g_plugin_inflight;
+    const s_probe = g_plugin_probe;
+    defer {
+        g_plugin_jobs = s_jobs;
+        g_plugin_count = s_count;
+        g_plugin_launched = s_launched;
+        g_plugin_inflight = s_inflight;
+        g_plugin_probe = s_probe;
+    }
+
+    const r = @intFromEnum(plugin_cache.Renderer.mermaid);
+    g_plugin_probe[r] = true;
+    g_plugin_count = 6;
+    g_plugin_launched = [_]bool{false} ** plugin_cache.MAX_PLUGIN_JOBS;
+    g_plugin_inflight = 1;
+
+    // Slot 0: already launched & rendering; Slot 1: queued duplicate -> must piggyback.
+    g_plugin_jobs[0] = .{ .fence_line = 0, .renderer = .mermaid, .hash = 0x1111, .state = .rendering };
+    g_plugin_launched[0] = true;
+    g_plugin_jobs[1] = .{ .fence_line = 5, .renderer = .mermaid, .hash = 0x1111, .state = .queued };
+    // Slot 2: already ready; Slot 3: queued duplicate -> must copy .ready directly.
+    g_plugin_jobs[2] = .{ .fence_line = 10, .renderer = .mermaid, .hash = 0x2222, .state = .ready };
+    g_plugin_jobs[3] = .{ .fence_line = 15, .renderer = .mermaid, .hash = 0x2222, .state = .queued };
+    // Slot 4: already failed; Slot 5: queued duplicate -> must copy .failed directly.
+    g_plugin_jobs[4] = .{ .fence_line = 20, .renderer = .mermaid, .hash = 0x3333, .state = .failed };
+    g_plugin_jobs[5] = .{ .fence_line = 25, .renderer = .mermaid, .hash = 0x3333, .state = .queued };
+
+    pluginLaunchQueued();
+
+    try t.expectEqual(plugin_cache.JobState.rendering, g_plugin_jobs[1].state);
+    try t.expect(!g_plugin_launched[1]);
+    try t.expectEqual(@as(u8, 1), g_plugin_inflight);
+    try t.expectEqual(plugin_cache.JobState.ready, g_plugin_jobs[3].state);
+    try t.expect(!g_plugin_launched[3]);
+    try t.expectEqual(plugin_cache.JobState.failed, g_plugin_jobs[5].state);
+    try t.expect(!g_plugin_launched[5]);
+
+    // Resolving slot 0 to .ready propagates to unlaunched sibling slot 1.
+    g_plugin_launched[0] = false;
+    g_plugin_jobs[0].state = .ready;
+    pluginPropagateSiblings(0, .ready);
+    try t.expectEqual(plugin_cache.JobState.ready, g_plugin_jobs[1].state);
 }

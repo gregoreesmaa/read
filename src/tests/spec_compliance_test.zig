@@ -9,7 +9,7 @@ const FullStore = struct {
     defs: [16]simd.RefDef = undefined,
     def_count: usize = 0,
     entities: layout.EntityStore = .{},
-    join: [layout.JOIN_BUF_LEN]u8 = undefined,
+    join: layout.JoinStore = .{},
 };
 
 fn renderFull(doc: []const u8, lines: []simd.Line, n: usize, cmds: []layout.DrawCommand, st: *FullStore) usize {
@@ -18,6 +18,7 @@ fn renderFull(doc: []const u8, lines: []simd.Line, n: usize, cmds: []layout.Draw
     std.debug.assert(cmds.len > 32);
     st.def_count = simd.scanRefDefs(doc, lines[0..n], &st.defs);
     st.entities.reset();
+    st.join.reset();
     var config = layout.ViewportConfig{
         .window_width = 1200.0,
         .window_height = 900.0,
