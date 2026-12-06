@@ -2074,108 +2074,75 @@ static void show_open_panel(void) {
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (GetOpenFileNameA(&ofn)) read_open_file_path(file);
 }
-// External-change watcher (#44): a watcher thread parked in
-// FindFirstChangeNotificationW — event-driven wait, zero idle cost, no
-// polling. Re-arms via platform_watch_file (cold path).
-static HANDLE g_watch_thread = NULL;
-static HANDLE g_watch_stop = NULL;
-static char g_watch_path[2048] = {0};
-static char g_watch_dir[2048] = {0};
+// External-change watcher (#44): 250ms WM_TIMER mtime/size check via
+// GetFileAttributesExW — zero open handles, zero file locking, runs on the
+// UI thread so on_file_changed() + InvalidateRect repaint cleanly without
+// races. Re-arms via platform_watch_file (cold path).
+#define WM_WATCH_TICK (WM_APP + 2)
+static WCHAR g_watch_wpath[2048] = {0};
+static FILETIME g_watch_mtime = {0, 0};
+static DWORD g_watch_size_lo = 0;
+static DWORD g_watch_size_hi = 0;
+static int g_watch_attr_valid = 0;
 static int g_watch_armed = 0;
-static CRITICAL_SECTION g_state_cs;
-static INIT_ONCE g_state_once = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK state_once_init(PINIT_ONCE once, PVOID param, PVOID* ctx) {
-    (void)once; (void)param; (void)ctx;
-    InitializeCriticalSection(&g_state_cs);
-    return TRUE;
-}
-// Tests drive the watcher without platform_init: lazily init the lock.
-static void state_lock(void) {
-    InitOnceExecuteOnce(&g_state_once, state_once_init, NULL, NULL);
-    EnterCriticalSection(&g_state_cs);
-}
-static void state_unlock(void) {
-    LeaveCriticalSection(&g_state_cs);
-}
+static UINT_PTR g_watch_timer = 0;
 static void apply_window_appearance(int dark);
-static DWORD WINAPI watch_thread_proc(LPVOID arg) {
-    (void)arg;
-    for (;;) {
-        char dir[2048];
-        state_lock();
-        strcpy(dir, g_watch_dir);
-        state_unlock();
-        if (!dir[0]) return 0;
-        WCHAR w[2048];
-        int wn = utf8_to_wide(dir, (int)strlen(dir), w, 2047);
-        if (wn <= 0) return 0;
-        w[wn] = 0;
-        HANDLE chg = FindFirstChangeNotificationW(w, FALSE,
-            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE |
-            FILE_NOTIFY_CHANGE_FILE_NAME);
-        if (chg == INVALID_HANDLE_VALUE) return 0;
-        HANDLE wait[2] = { chg, g_watch_stop };
-        DWORD r = WaitForMultipleObjects(2, wait, FALSE, INFINITE);
-        FindCloseChangeNotification(chg);
-        if (r != WAIT_OBJECT_0) return 0;
-        // Coalesce editor write bursts (save = several events).
-        Sleep(150);
-        state_lock();
-        int armed = g_watch_armed;
-        state_unlock();
-        if (armed && g_callbacks.on_file_changed) g_callbacks.on_file_changed();
-    }
+static void watch_timer_fire(void) {
+    if (!g_watch_armed || !g_watch_wpath[0]) return;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(g_watch_wpath, GetFileExInfoStandard, &fad)) return;
+    int changed = !g_watch_attr_valid ||
+        fad.ftLastWriteTime.dwLowDateTime != g_watch_mtime.dwLowDateTime ||
+        fad.ftLastWriteTime.dwHighDateTime != g_watch_mtime.dwHighDateTime ||
+        fad.nFileSizeLow != g_watch_size_lo ||
+        fad.nFileSizeHigh != g_watch_size_hi;
+    if (!changed) return;
+    g_watch_mtime = fad.ftLastWriteTime;
+    g_watch_size_lo = fad.nFileSizeLow;
+    g_watch_size_hi = fad.nFileSizeHigh;
+    g_watch_attr_valid = 1;
+    if (g_callbacks.on_file_changed) g_callbacks.on_file_changed();
+    if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
 }
 void platform_unwatch_file(void) {
-    state_lock();
-    g_watch_path[0] = '\0';
-    g_watch_dir[0] = '\0';
+    g_watch_wpath[0] = L'\0';
     g_watch_armed = 0;
-    HANDLE stop = g_watch_stop;
-    state_unlock();
-    if (stop) SetEvent(stop);
+    g_watch_attr_valid = 0;
+    if (g_watch_timer && g_hwnd) {
+        KillTimer(g_hwnd, WM_WATCH_TICK);
+        g_watch_timer = 0;
+    }
 }
 void platform_watch_file(const char* path, int path_len) {
-    platform_unwatch_file();
-    if (!path || path_len <= 0 || path_len >= 2048) return;
-    char buf[2048];
-    memcpy(buf, path, (size_t)path_len);
-    buf[path_len] = '\0';
-    // Watch the containing directory (file may be replaced, killing a
-    // file handle watch — same re-arm rationale as macos.m).
-    char dir[2048];
-    strcpy(dir, buf);
-    char* sep = strrchr(dir, '\\');
-    char* sep2 = strrchr(dir, '/');
-    if (sep2 && (!sep || sep2 > sep)) sep = sep2;
-    if (sep) {
-        if (sep == dir) dir[1] = '\0';
-        else *sep = '\0';
-    } else {
-        DWORD n = GetCurrentDirectoryA(2047, dir);
-        if (n == 0 || n >= 2047) return;
+    if (!path || path_len <= 0 || path_len >= 2048) {
+        platform_unwatch_file();
+        return;
     }
-    state_lock();
-    strcpy(g_watch_path, buf);
-    strcpy(g_watch_dir, dir);
+    WCHAR wbuf[2048];
+    int wn = utf8_path_to_wide(path, path_len, wbuf, 2047);
+    if (wn <= 0) {
+        platform_unwatch_file();
+        return;
+    }
+    wbuf[wn] = L'\0';
+    memcpy(g_watch_wpath, wbuf, (size_t)(wn + 1) * sizeof(WCHAR));
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(g_watch_wpath, GetFileExInfoStandard, &fad)) {
+        g_watch_mtime = fad.ftLastWriteTime;
+        g_watch_size_lo = fad.nFileSizeLow;
+        g_watch_size_hi = fad.nFileSizeHigh;
+        g_watch_attr_valid = 1;
+    } else {
+        g_watch_attr_valid = 0;
+    }
     g_watch_armed = 1;
-    if (!g_watch_stop) g_watch_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (g_watch_stop) ResetEvent(g_watch_stop);
-    if (!g_watch_thread) {
-        g_watch_thread = CreateThread(NULL, 0, watch_thread_proc, NULL, 0, NULL);
-    } else {
-        // Wake the parked thread so it re-reads the new directory.
-        SetEvent(g_watch_stop);
-        ResetEvent(g_watch_stop);
+    if (g_hwnd && !g_watch_timer) {
+        g_watch_timer = SetTimer(g_hwnd, WM_WATCH_TICK, 250, NULL);
     }
-    state_unlock();
 }
 #ifdef TEST_HOOKS
 int platform_test_watch_active(void) {
-    state_lock();
-    int a = g_watch_armed;
-    state_unlock();
-    return a;
+    return g_watch_armed;
 }
 #endif
 
@@ -2187,7 +2154,10 @@ static int g_find_had_query = 0;
 static void read_find_close(void) {
     if (g_callbacks.on_find_closed) g_callbacks.on_find_closed();
     if (g_find_hwnd) ShowWindow(g_find_hwnd, SW_HIDE);
-    if (g_hwnd) SetFocus(g_hwnd);
+    if (g_hwnd) {
+        SetFocus(g_hwnd);
+        InvalidateRect(g_hwnd, NULL, FALSE);
+    }
 }
 static WNDPROC g_find_edit_prev = NULL;
 static LRESULT CALLBACK find_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2197,6 +2167,7 @@ static LRESULT CALLBACK find_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         if (g_callbacks.on_find_next) g_callbacks.on_find_next(prev);
         return 0;
     }
+    if (msg == WM_CHAR && wp == 0x1B) { read_find_close(); return 0; }
     return CallWindowProcW(g_find_edit_prev, hwnd, msg, wp, lp);
 }
 static LRESULT CALLBACK find_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2218,6 +2189,7 @@ static LRESULT CALLBACK find_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_callbacks.on_find_next) g_callbacks.on_find_next(prev);
         return 0;
     }
+    if (msg == WM_CHAR && wp == 0x1B) { read_find_close(); return 0; }
     if (msg == WM_CLOSE) { read_find_close(); return 0; }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -2738,6 +2710,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER:
         if (wp == WM_READ_TICK) { smooth_timer_fire(); return 0; }
+        if (wp == WM_WATCH_TICK) { watch_timer_fire(); return 0; }
         break;
     case WM_MOUSEMOVE: {
         float mx = (float)GET_X_LPARAM(lp), my = (float)GET_Y_LPARAM(lp);
@@ -2831,10 +2804,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CHAR: {
-        // Control characters from Ctrl+C (0x03) / Ctrl+A (0x01) handle copy
-        // and select-all even when WM_CHAR is posted directly.
+        // Control characters from Ctrl+C (0x03) / Ctrl+A (0x01) / Ctrl+F (0x06)
+        // handle copy, select-all, and find even when WM_CHAR is posted directly.
         if (wp == 3) { copy_selection_to_clipboard(); return 0; }
         if (wp == 1) { select_all_document(); return 0; }
+        if (wp == 6) { read_find_show(); return 0; }
+        if (wp == 0x1B && g_find_hwnd && IsWindowVisible(g_find_hwnd)) {
+            read_find_close();
+            return 0;
+        }
         // WM_CHAR carries the translated character (Shift+/ => '?').
         if (!key_mods_plain()) return 0;
         int c = (int)wp;
@@ -2856,6 +2834,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY:
+        if (g_watch_timer) { KillTimer(hwnd, WM_WATCH_TICK); g_watch_timer = 0; }
+        if (g_smooth_timer) { KillTimer(hwnd, WM_READ_TICK); g_smooth_timer = 0; }
         PostQuitMessage(0);
         return 0;
     }
@@ -2864,7 +2844,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int platform_init(const char* title, int width, int height, PlatformCallbacks callbacks) {
     g_callbacks = callbacks;
-    InitOnceExecuteOnce(&g_state_once, state_once_init, NULL, NULL);
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = wnd_proc;
@@ -2886,6 +2865,9 @@ int platform_init(const char* title, int width, int height, PlatformCallbacks ca
         NULL, NULL, GetModuleHandleW(NULL), NULL);
     if (!hwnd) return -1;
     g_hwnd = hwnd;
+    if (g_watch_armed && !g_watch_timer) {
+        g_watch_timer = SetTimer(g_hwnd, WM_WATCH_TICK, 250, NULL);
+    }
     DragAcceptFiles(hwnd, TRUE);
     // Initial theme follows the system (#47): registry probe now, Zig sync
     // via on_appearance so launch never flashes the wrong palette.

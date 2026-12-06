@@ -2173,6 +2173,7 @@ fn onKey(key_code: c_int, hovered_block_id: c_int) callconv(.c) void {
         },
         .toggle_help => {
             g_show_help = !g_show_help;
+            if (g_show_help) bridge.platform_clear_selection();
         },
         .dismiss_help => {
             g_show_help = false;

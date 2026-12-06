@@ -6,6 +6,7 @@ const port_fs = @import("port_fs.zig");
 pub const MappedFile = struct {
     bytes: []const u8,
     fd: if (builtin.os.tag == .windows) std.os.windows.HANDLE else std.posix.fd_t,
+    is_virtual_alloc: if (builtin.os.tag == .windows) bool else void = if (builtin.os.tag == .windows) false else {},
 
     pub fn open(path: []const u8) !MappedFile {
         if (builtin.os.tag == .windows) {
@@ -17,7 +18,7 @@ pub const MappedFile = struct {
             const h_file = kernel32.CreateFileW(
                 @ptrCast(&path_w),
                 GENERIC_READ,
-                FILE_SHARE_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 null,
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL,
@@ -31,9 +32,54 @@ pub const MappedFile = struct {
             if (size_lo == 0xFFFFFFFF and kernel32.GetLastError() != 0) return error.StatFailed;
             const size: u64 = (@as(u64, size_hi) << 32) | size_lo;
             if (size == 0) {
+                _ = kernel32.CloseHandle(h_file);
                 return MappedFile{
                     .bytes = &[_]u8{},
-                    .fd = h_file,
+                    .fd = INVALID_HANDLE_VALUE,
+                    .is_virtual_alloc = false,
+                };
+            }
+
+            // On Windows, holding a CreateFileMappingW/MapViewOfFile section
+            // prevents other processes from truncating or overwriting the file
+            // even with FILE_SHARE_WRITE | FILE_SHARE_DELETE. For files up to
+            // 32 MiB, read into a VirtualAlloc buffer and close the handle
+            // immediately so editors can freely save/rename for live reload.
+            if (size <= windows_copy_threshold) {
+                const size_usize: usize = @intCast(size);
+                const ptr = kernel32.VirtualAlloc(
+                    null,
+                    size_usize,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                ) orelse return error.MappingFailed;
+                errdefer _ = kernel32.VirtualFree(ptr, 0, MEM_RELEASE);
+
+                const buf: [*]u8 = @ptrCast(ptr);
+                var total_read: usize = 0;
+                while (total_read < size_usize) {
+                    const remaining = size_usize - total_read;
+                    const chunk: u32 = @intCast(@min(remaining, std.math.maxInt(u32)));
+                    var bytes_read: u32 = 0;
+                    if (kernel32.ReadFile(h_file, buf + total_read, chunk, &bytes_read, null) == 0) {
+                        return error.ReadFailed;
+                    }
+                    if (bytes_read == 0) break;
+                    total_read += bytes_read;
+                }
+                _ = kernel32.CloseHandle(h_file);
+                if (total_read == 0) {
+                    _ = kernel32.VirtualFree(ptr, 0, MEM_RELEASE);
+                    return MappedFile{
+                        .bytes = &[_]u8{},
+                        .fd = INVALID_HANDLE_VALUE,
+                        .is_virtual_alloc = false,
+                    };
+                }
+                return MappedFile{
+                    .bytes = buf[0..total_read],
+                    .fd = INVALID_HANDLE_VALUE,
+                    .is_virtual_alloc = true,
                 };
             }
 
@@ -60,6 +106,7 @@ pub const MappedFile = struct {
             return MappedFile{
                 .bytes = @as([*]const u8, @ptrCast(ptr.?))[0..@intCast(size)],
                 .fd = h_file,
+                .is_virtual_alloc = false,
             };
         } else {
             // Direct POSIX syscalls
@@ -144,13 +191,19 @@ pub const MappedFile = struct {
     pub fn close(self: *MappedFile) void {
         if (self.bytes.len > 0) {
             if (builtin.os.tag == .windows) {
-                _ = kernel32.UnmapViewOfFile(self.bytes.ptr);
+                if (self.is_virtual_alloc) {
+                    _ = kernel32.VirtualFree(@constCast(self.bytes.ptr), 0, MEM_RELEASE);
+                } else {
+                    _ = kernel32.UnmapViewOfFile(self.bytes.ptr);
+                }
             } else {
                 std.posix.munmap(@alignCast(self.bytes));
             }
         }
         if (builtin.os.tag == .windows) {
-            _ = kernel32.CloseHandle(self.fd);
+            if (self.fd != INVALID_HANDLE_VALUE) {
+                _ = kernel32.CloseHandle(self.fd);
+            }
         } else {
             _ = std.c.close(self.fd);
         }
@@ -190,15 +243,40 @@ const kernel32 = if (builtin.os.tag == .windows) struct {
     ) callconv(.winapi) ?*anyopaque;
     pub extern "kernel32" fn UnmapViewOfFile(lpBaseAddress: *const anyopaque) callconv(.winapi) c_int;
     pub extern "kernel32" fn CloseHandle(hObject: std.os.windows.HANDLE) callconv(.winapi) c_int;
+    pub extern "kernel32" fn ReadFile(
+        hFile: std.os.windows.HANDLE,
+        lpBuffer: [*]u8,
+        nNumberOfBytesToRead: u32,
+        lpNumberOfBytesRead: ?*u32,
+        lpOverlapped: ?*anyopaque,
+    ) callconv(.winapi) c_int;
+    pub extern "kernel32" fn VirtualAlloc(
+        lpAddress: ?*anyopaque,
+        dwSize: usize,
+        flAllocationType: u32,
+        flProtect: u32,
+    ) callconv(.winapi) ?*anyopaque;
+    pub extern "kernel32" fn VirtualFree(
+        lpAddress: *anyopaque,
+        dwSize: usize,
+        dwFreeType: u32,
+    ) callconv(.winapi) c_int;
 } else struct {};
 
 const INVALID_HANDLE_VALUE: std.os.windows.HANDLE = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
 const GENERIC_READ: u32 = 0x80000000;
 const FILE_SHARE_READ: u32 = 0x00000001;
+const FILE_SHARE_WRITE: u32 = 0x00000002;
+const FILE_SHARE_DELETE: u32 = 0x00000004;
 const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
 const PAGE_READONLY: u32 = 0x02;
+const PAGE_READWRITE: u32 = 0x04;
 const FILE_MAP_READ: u32 = 0x0004;
+const MEM_COMMIT: u32 = 0x00001000;
+const MEM_RESERVE: u32 = 0x00002000;
+const MEM_RELEASE: u32 = 0x00008000;
+const windows_copy_threshold: u64 = 32 * 1024 * 1024;
 
 /// Goldilocks window: keep the viewport plus exactly one screen-height above
 /// and below resident; pages far outside get MADV_DONTNEED (see ideas.txt:3).
@@ -425,6 +503,29 @@ test "mmap: release wiring keeps viewport resident (issue #388 audit)" {
     defer main_src.close();
     try std.testing.expect(std.mem.indexOf(u8, main_src.bytes, "releaseOutsideWindow") != null);
     try std.testing.expect(std.mem.indexOf(u8, main_src.bytes, "goldilocksScrollWindow") != null);
+}
+
+test "mmap: open file can be overwritten and truncated while mapped" {
+    const path = "mmap_live_reload_test.md";
+    const initial = "# Initial\nhello world\n";
+    const updated = "# Updated\nshort\n";
+    var fio = port_fs.TestIo.init();
+    defer fio.deinit();
+    const fio_io = fio.io();
+    const fio_cwd = std.Io.Dir.cwd();
+    try port_fs.writeFile(fio_io, fio_cwd, path, initial);
+    defer port_fs.deleteFile(fio_io, fio_cwd, path);
+
+    var mapped = try MappedFile.open(path);
+    defer mapped.close();
+    try std.testing.expectEqualStrings(initial, mapped.bytes);
+
+    // Overwrite & truncate while `mapped` is still open (live-reload contract).
+    try port_fs.writeFile(fio_io, fio_cwd, path, updated);
+
+    var reopened = try MappedFile.open(path);
+    defer reopened.close();
+    try std.testing.expectEqualStrings(updated, reopened.bytes);
 }
 
 /// Release pages of `bytes` outside [keep_start, keep_end).
