@@ -283,7 +283,7 @@ static uint16_t zatex_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
 }
 
 static HFONT zatex_make_font(int px, const WCHAR *name) {
-    static LOGFONTW lf = { .lfWeight = FW_NORMAL, .lfCharSet = DEFAULT_CHARSET, .lfQuality = CLEARTYPE_QUALITY };
+    static LOGFONTW lf = { .lfWeight = FW_NORMAL, .lfCharSet = DEFAULT_CHARSET, .lfQuality = CLEARTYPE_NATURAL_QUALITY };
     lf.lfHeight = -px;
     lstrcpynW(lf.lfFaceName, name, LF_FACESIZE);
     return CreateFontIndirectW(&lf);
@@ -753,6 +753,11 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
                         unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
     if (!g_draw_dc || font_px <= 0) return;
     if (zatex_layout_once(tex, tex_len, display) != ZATEX_OK) return;
+    extern float g_dpi_scale;
+    float dpi = g_dpi_scale;
+    font_px *= dpi;
+    x *= dpi;
+    y_top *= dpi;
     HDC dc = g_draw_dc;
     float s = font_px * 0.001f;
 #ifdef TEST_HOOKS
@@ -789,7 +794,7 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
         ZatexRule *rl = &zatex_rules[i];
         int y0 = zatex_round(y_top, rl->y, s);
         int h = zatex_round(y_top, rl->y + (int32_t)rl->h, s) - y0;
-        fill_rgba(x + (float)rl->x * s, (float)y0, (float)(int32_t)rl->w * s, (float)(h > 0 ? h : 1), r, g, b, a);
+        fill_rgba_raw(x + (float)rl->x * s, (float)y0, (float)(int32_t)rl->w * s, (float)(h > 0 ? h : 1), r, g, b, a);
     }
     int prev_bk = SetBkMode(dc, TRANSPARENT);
     COLORREF base_c = RGB(r, g, b);

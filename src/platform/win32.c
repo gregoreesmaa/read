@@ -67,6 +67,12 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#ifndef CLEARTYPE_NATURAL_QUALITY
+#define CLEARTYPE_NATURAL_QUALITY 6
+#endif
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
 
 #ifdef READ_GDIP
 // Full gdiplus.h (not just the flat header: the flat header alone lacks
@@ -104,6 +110,8 @@ static HDC g_memdc = NULL;          // DIB framebuffer DC (live + headless draws
 static HBITMAP g_dib = NULL;
 static unsigned char* g_dib_bits = NULL;
 static int g_dib_w = 0, g_dib_h = 0;
+static int g_buf_w = 0, g_buf_h = 0;
+float g_dpi_scale = 1.0f;
 static HDC g_draw_dc = NULL;        // non-NULL only inside a draw pass
 #define FONT_CACHE_SLOTS 8
 typedef struct {
@@ -511,7 +519,7 @@ static HFONT font_for_run_ex(float font_size, int is_bold, int is_italic, int is
     for (int k = 0; k < 2; k++) {
         f = CreateFontW(-px, 0, 0, 0, face_weight(is_bold, is_heading),
             is_italic ? TRUE : FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY,
             pitch_family, faces[k]);
         if (f) break;
     }
@@ -526,6 +534,15 @@ static HFONT font_for_run_ex(float font_size, int is_bold, int is_italic, int is
 }
 static HFONT font_for_run(float font_size, int is_bold, int is_italic, int is_mono, int is_heading) {
     return font_for_run_ex(font_size, is_bold, is_italic, is_mono, is_heading, NULL, 0);
+}
+static HFONT g_find_font = NULL;
+static void font_cache_clear(void) {
+    for (int i = 0; i < FONT_CACHE_SLOTS; i++) {
+        if (g_font_cache[i].font) { DeleteObject(g_font_cache[i].font); g_font_cache[i].font = NULL; }
+        g_font_cache[i].px = 0;
+    }
+    if (g_copy_font) { DeleteObject(g_copy_font); g_copy_font = NULL; }
+    if (g_find_font) { DeleteObject(g_find_font); g_find_font = NULL; }
 }
 #ifdef TEST_HOOKS
 // Forced-scale headless text uses bi-level (non-antialiased) glyphs: the
@@ -1106,19 +1123,16 @@ static float get_x_for_char_index(QuadTextRecord* rec, int char_idx) {
 // ---------------------------------------------------------------------------
 // Pixel primitives (all draw into g_draw_dc; no-ops outside a draw pass)
 // ---------------------------------------------------------------------------
-static void fill_rgba(float x, float y, float w, float h,
-                      unsigned char r, unsigned char gg, unsigned char b, unsigned char a) {
-    if (!g_draw_dc || w <= 0.0f || h <= 0.0f) return;
+static __attribute__((noinline)) void fill_rgba_px(int x0, int y0, int x1, int y1,
+                         unsigned char r, unsigned char gg, unsigned char b, unsigned char a) {
+    if (!g_draw_dc || x1 <= x0 || y1 <= y0) return;
     if (a == 255) {
         SetDCBrushColor(g_draw_dc, RGB(r, gg, b));
-        RECT rc = { (int)floorf(x), (int)floorf(y),
-                    (int)ceilf(x + w), (int)ceilf(y + h) };
+        RECT rc = { x0, y0, x1, y1 };
         FillRect(g_draw_dc, &rc, (HBRUSH)GetStockObject(DC_BRUSH));
         return;
     }
     // Translucent src-over onto the DIB (all of ours are opaque dst).
-    int x0 = (int)floorf(x), y0 = (int)floorf(y);
-    int x1 = (int)ceilf(x + w), y1 = (int)ceilf(y + h);
     if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
     if (x1 > g_dib_w) x1 = g_dib_w; if (y1 > g_dib_h) y1 = g_dib_h;
     if (x1 <= x0 || y1 <= y0 || !g_dib_bits) return;
@@ -1133,6 +1147,16 @@ static void fill_rgba(float x, float y, float w, float h,
         }
     }
 }
+static void fill_rgba_raw(float x, float y, float w, float h,
+                          unsigned char r, unsigned char gg, unsigned char b, unsigned char a) {
+    if (!g_draw_dc || w <= 0.0f || h <= 0.0f) return;
+    fill_rgba_px((int)floorf(x), (int)floorf(y), (int)ceilf(x + w), (int)ceilf(y + h), r, gg, b, a);
+}
+static void fill_rgba(float x, float y, float w, float h,
+                      unsigned char r, unsigned char gg, unsigned char b, unsigned char a) {
+    float s = g_dpi_scale;
+    fill_rgba_raw(x * s, y * s, w * s, h * s, r, gg, b, a);
+}
 void platform_draw_rect(float x, float y, float w, float h,
                         unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
     fill_rgba(x, y, w, h, r, g, b, a);
@@ -1141,14 +1165,17 @@ void platform_draw_pill(float x, float y, float w, float h, float radius,
                         unsigned char fr, unsigned char fg, unsigned char fb, unsigned char fa,
                         unsigned char br, unsigned char bg, unsigned char bb, unsigned char ba) {
     if (!g_draw_dc || w <= 0.0f || h <= 0.0f) return;
+    float s = g_dpi_scale;
+    x *= s; y *= s; w *= s; h *= s; radius *= s;
     float rr = radius < fminf(w, h) * 0.5f ? radius : fminf(w, h) * 0.5f;
-    (void)rr;
     // Fill: solid fast path, else per-pixel rounded-rect coverage.
     int x0 = (int)floorf(x), y0 = (int)floorf(y);
     int x1 = (int)ceilf(x + w), y1 = (int)ceilf(y + h);
     if (fa == 255) {
+        int pw = (int)(s + 0.5f);
+        if (pw < 1) pw = 1;
         HBRUSH fbr = CreateSolidBrush(RGB(fr, fg, fb));
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(br, bg, bb));
+        HPEN pen = CreatePen(PS_SOLID, pw, RGB(br, bg, bb));
         HGDIOBJ of = SelectObject(g_draw_dc, fbr);
         HGDIOBJ op = SelectObject(g_draw_dc, pen);
         RoundRect(g_draw_dc, x0, y0, x1, y1, (int)(rr * 2), (int)(rr * 2));
@@ -1160,6 +1187,7 @@ void platform_draw_pill(float x, float y, float w, float h, float radius,
     if (x1 > g_dib_w) x1 = g_dib_w; if (y1 > g_dib_h) y1 = g_dib_h;
     if (x1 <= x0 || y1 <= y0 || !g_dib_bits) return;
     float cx0 = x + rr, cx1 = x + w - rr, cy0 = y + rr, cy1 = y + h - rr;
+    float edge_band = 0.5f + s;
     unsigned ia = fa, inv = 255 - ia;
     for (int yy = y0; yy < y1; yy++) {
         unsigned char* row = g_dib_bits + (size_t)yy * g_dib_w * 4;
@@ -1178,8 +1206,8 @@ void platform_draw_pill(float x, float y, float w, float h, float radius,
             p[0] = (unsigned char)((fb * ea + p[0] * einv + 127) / 255);
             p[1] = (unsigned char)((fg * ea + p[1] * einv + 127) / 255);
             p[2] = (unsigned char)((fr * ea + p[2] * einv + 127) / 255);
-            // 1px border: stroke where the pixel straddles the edge band.
-            if (ba && d > rr - 1.5f) {
+            // 1px (scaled) border: stroke where the pixel straddles the edge band.
+            if (ba && d > rr - edge_band) {
                 unsigned e2 = ba > ea ? ba : ea;
                 unsigned e2i = 255 - e2;
                 p[0] = (unsigned char)((bb * e2 + p[0] * e2i + 127) / 255);
@@ -1247,11 +1275,15 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
                         const char* link_url, int link_url_len) {
     if (!g_draw_dc || len <= 0 || !text) return;
     if (!link_url || link_url_len <= 0) g_last_ul.valid = 0;
-    HFONT f = font_for_run_ex(font_size, is_bold, is_italic, is_mono, is_heading, text, len);
+    float s = g_dpi_scale;
+    float d_font_size = font_size * s;
+    HFONT f = font_for_run_ex(d_font_size, is_bold, is_italic, is_mono, is_heading, text, len);
     if (!f) return;
     HFONT old = (HFONT)SelectObject(g_draw_dc, f);
-    float rh = font_size * 1.0f, run_ascent = 0.0f;
-    float rw = measure_run_ex(g_draw_dc, text, len, font_size, is_bold, is_italic, is_heading, is_mono, &rh, &run_ascent);
+    float d_rh = d_font_size, run_ascent = 0.0f;
+    float d_rw = measure_run_ex(g_draw_dc, text, len, d_font_size, is_bold, is_italic, is_heading, is_mono, &d_rh, &run_ascent);
+    float inv_s = 1.0f / s;
+    float rw = d_rw * inv_s, rh = d_rh * inv_s;
     record_text_quad(text, len, x, y, rw, rh, font_size,
                      is_bold, is_italic, is_mono, is_heading, link_url, link_url_len);
     g_shape_misses++;
@@ -1266,6 +1298,7 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
     int wn = utf8_to_wide(text, len, wtmp, 767);
     if (wn > 0) {
         int bidi = run_needs_bidi_face(text, len);
+        float dx = x * s, dy = y * s;
         // Baseline-anchored placement (issue #401 threads 4176655377/
         // 4176657394): glyph true baselines land on the shared y+0.85em
         // line that the link-underline rule and the inline-code pill honor,
@@ -1277,8 +1310,8 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
         // the run font's own ascent, already measured once on the selected
         // font alongside the run measure above (zero extra GDI calls). Same
         // anchor contract as macos.m's dest_y (y + size*0.85 - ascent).
-        int pascent = run_ascent > 0.0f ? (int)(run_ascent + 0.5f) : (int)(font_size + 0.5f);
-        int iy = (int)floorf(y + font_size * 0.85f + 0.5f);
+        int pascent = run_ascent > 0.0f ? (int)(run_ascent + 0.5f) : (int)(d_font_size + 0.5f);
+        int iy = (int)floorf(dy + d_font_size * 0.85f + 0.5f);
         int prev_bk = SetBkMode(g_draw_dc, TRANSPARENT);
         COLORREF prev_c = SetTextColor(g_draw_dc, RGB(r, g, b));
         // For ASCII monospace runs, supply exact per-character advances matching
@@ -1287,8 +1320,8 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
         // tracking works at all heading sizes without overflowing word gaps.
         int run_dx[768];
         const int* use_dx = NULL;
-        if (is_mono && !bidi && wn == len && font_size > 0.0f) {
-            float adv = font_size * 0.60f;
+        if (is_mono && !bidi && wn == len && d_font_size > 0.0f) {
+            float adv = d_font_size * 0.60f;
             int prev_x = 0;
             for (int i = 0; i < wn; i++) {
                 int next_x = (int)floorf((float)(i + 1) * adv + 0.5f);
@@ -1296,22 +1329,24 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
                 prev_x = next_x;
             }
             use_dx = run_dx;
-        } else if (!is_mono && !bidi && font_size > 0.0f) {
-            if (build_run_dx(wtmp, wn, font_size, is_heading, is_bold, is_italic, run_dx) >= 0)
+        } else if (!is_mono && !bidi && d_font_size > 0.0f) {
+            if (build_run_dx(wtmp, wn, d_font_size, is_heading, is_bold, is_italic, run_dx) >= 0)
                 use_dx = run_dx;
         }
-        int extra = (bidi || use_dx) ? 0 : heading_tracking_px(font_size, is_heading, is_mono);
+        int extra = (bidi || use_dx) ? 0 : heading_tracking_px(d_font_size, is_heading, is_mono);
         int prev_extra = SetTextCharacterExtra(g_draw_dc, extra);
-        int ix = (int)floorf(x + 0.5f);
+        int ix = (int)floorf(dx + 0.5f);
         int iy0 = iy - pascent;
         // Clip ink to the measured run slot (issue #401) with 1px left /
         // 2px right allowance for ClearType fringes & italic overhangs, and
         // vertical bounds covering both y..y+rh and iy0..iy0+rh so tall
         // ascenders/diacritics are never clipped.
-        int clip_top = iy0 < (int)floorf(y) ? iy0 : (int)floorf(y);
-        int clip_bot = iy0 + (int)ceilf(rh);
-        if ((int)ceilf(y + rh) > clip_bot) clip_bot = (int)ceilf(y + rh);
-        RECT clip = { (int)floorf(x) - 1, clip_top, (int)ceilf(x + rw) + 2, clip_bot };
+        int clip_pad_l = (int)ceilf(1.0f * s);
+        int clip_pad_r = (int)ceilf(2.0f * s);
+        int clip_top = iy0 < (int)floorf(dy) ? iy0 : (int)floorf(dy);
+        int clip_bot = iy0 + (int)ceilf(d_rh);
+        if ((int)ceilf(dy + d_rh) > clip_bot) clip_bot = (int)ceilf(dy + d_rh);
+        RECT clip = { (int)floorf(dx) - clip_pad_l, clip_top, (int)ceilf(dx + d_rw) + clip_pad_r, clip_bot };
         UINT eto_flags = ETO_CLIPPED | (bidi ? ETO_RTLREADING : 0);
 #ifdef TEST_HOOKS
         if (q_bilevel) {
@@ -1387,13 +1422,14 @@ typedef struct {
 
 static void sel_band_flush(SelBandState* s) {
     if (!s->active) return;
-    int iy0 = (int)floorf(s->y0);
-    int iy1 = (int)ceilf(s->y1);
-    if (s->has_prev_row && s->doc_y > s->prev_doc_y && iy0 <= s->prev_y1 + 8) {
+    float sc = g_dpi_scale;
+    int iy0 = (int)floorf(s->y0 * sc);
+    int iy1 = (int)ceilf(s->y1 * sc);
+    if (s->has_prev_row && s->doc_y > s->prev_doc_y && iy0 <= s->prev_y1 + (int)(8.0f * sc + 0.5f)) {
         iy0 = s->prev_y1;
     }
     if (iy1 > iy0 && s->x1 > s->x0) {
-        fill_rgba(s->x0, (float)iy0, s->x1 - s->x0, (float)(iy1 - iy0), 56, 148, 250, 82);
+        fill_rgba_px((int)floorf(s->x0 * sc), iy0, (int)ceilf(s->x1 * sc), iy1, 56, 148, 250, 82);
         s->has_prev_row = 1;
         s->prev_doc_y = s->doc_y;
         s->prev_y1 = iy1;
@@ -1564,7 +1600,9 @@ static void union_box(float ax, float ay, float aw, float ah,
 }
 static void invalidate_box(float x, float y, float w, float h) {
     if (!g_hwnd || w <= 0 || h <= 0) return;
-    RECT rc = { (int)floorf(x), (int)floorf(y), (int)ceilf(x + w), (int)ceilf(y + h) };
+    float s = g_dpi_scale;
+    RECT rc = { (int)floorf(x * s), (int)floorf(y * s),
+                (int)ceilf((x + w) * s), (int)ceilf((y + h) * s) };
     InvalidateRect(g_hwnd, &rc, FALSE);
 }
 
@@ -1609,9 +1647,11 @@ static void paint_copy_button(void) {
         WCHAR wl[16];
         int wn = utf8_to_wide(label, ll, wl, 16);
         if (!g_copy_font) {
-            g_copy_font = CreateFontW(-11, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+            int cpx = (int)(11.0f * g_dpi_scale + 0.5f);
+            if (cpx < 1) cpx = 1;
+            g_copy_font = CreateFontW(-cpx, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                CLEARTYPE_NATURAL_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
         }
         HFONT old = g_copy_font ? (HFONT)SelectObject(g_draw_dc, g_copy_font) : NULL;
         SIZE sz = { 0, 0 };
@@ -1621,8 +1661,9 @@ static void paint_copy_button(void) {
             ? (copied ? RGB(26, 127, 55) : RGB(46, 52, 64))
             : (copied ? RGB(77, 217, 102) : RGB(217, 224, 235));
         COLORREF pc = SetTextColor(g_draw_dc, text_col);
-        if (wn > 0) ExtTextOutW(g_draw_dc, (int)(bx + (bw - sz.cx) * 0.5f),
-                                (int)(by + (bh - sz.cy) * 0.5f), 0, NULL, wl, wn, NULL);
+        float s = g_dpi_scale;
+        if (wn > 0) ExtTextOutW(g_draw_dc, (int)(bx * s + (bw * s - (float)sz.cx) * 0.5f),
+                                (int)(by * s + (bh * s - (float)sz.cy) * 0.5f), 0, NULL, wl, wn, NULL);
         SetBkMode(g_draw_dc, pbk);
         SetTextColor(g_draw_dc, pc);
         if (old) SelectObject(g_draw_dc, old);
@@ -1814,7 +1855,8 @@ static void paint_window(HDC hdc, int w, int h) {
     if (!g_memdc || !g_dib_bits) return;
     if (g_overshoot != 0.0f) {
         // Rubber-band: shift the finished frame (strip shows the theme bg).
-        int dy = (int)g_overshoot;
+        float s = g_dpi_scale;
+        int dy = (int)(g_overshoot * s);
         HBRUSH bg = CreateSolidBrush(g_synced_theme_dark == 0 ? RGB(250, 250, 250) : RGB(18, 18, 18));
         RECT full = { 0, 0, w, h };
         FillRect(hdc, &full, bg);
@@ -1824,8 +1866,11 @@ static void paint_window(HDC hdc, int w, int h) {
         if (g_max_scroll_y > 0.0f) {
             float p = g_scroll_y / g_max_scroll_y;
             if (p < 0) p = 0; if (p > 1) p = 1;
-            int ty = (int)(p * (h - SCROLLBAR_THUMB_H));
-            RECT sb = { w - 3, ty, w - 1, ty + (int)SCROLLBAR_THUMB_H };
+            int thumb_h = (int)(SCROLLBAR_THUMB_H * s + 0.5f);
+            int sb_w = (int)(2.0f * s + 0.5f);
+            int sb_pad = (int)(1.0f * s + 0.5f);
+            int ty = (int)(p * (h - thumb_h));
+            RECT sb = { w - sb_pad - sb_w, ty, w - sb_pad, ty + thumb_h };
             HBRUSH sb2 = CreateSolidBrush(g_synced_theme_dark == 0 ? RGB(40, 120, 240) : RGB(90, 160, 255));
             FillRect(hdc, &sb, sb2);
             DeleteObject(sb2);
@@ -1834,10 +1879,10 @@ static void paint_window(HDC hdc, int w, int h) {
     }
     BitBlt(hdc, 0, 0, w, h, g_memdc, 0, 0, SRCCOPY);
 }
-static void run_draw(int w, int h) {
-    if (!framebuffer_ensure(w, h)) return;
-    draw_pass_open(w, h);
-    if (g_callbacks.on_draw) g_callbacks.on_draw(w, h);
+static void run_draw(int lw, int lh, int pw, int ph) {
+    if (!framebuffer_ensure(pw, ph)) return;
+    draw_pass_open(pw, ph);
+    if (g_callbacks.on_draw) g_callbacks.on_draw(lw, lh);
     paint_selection_highlight();
     paint_copy_button();
     draw_pass_close();
@@ -1905,10 +1950,11 @@ int platform_get_pending_damage(float* x, float* y, float* w, float* h) {
 }
 void platform_begin_clip(float x, float y, float w, float h) {
     if (!g_draw_dc) return;
+    float s = g_dpi_scale;
     SaveDC(g_draw_dc);
     g_draw_clip_depth++;
-    IntersectClipRect(g_draw_dc, (int)floorf(x), (int)floorf(y),
-                      (int)ceilf(x + w), (int)ceilf(y + h));
+    IntersectClipRect(g_draw_dc, (int)floorf(x * s), (int)floorf(y * s),
+                      (int)ceilf((x + w) * s), (int)ceilf((y + h) * s));
 }
 void platform_end_clip(void) {
     if (!g_draw_dc || g_draw_clip_depth <= 0) return;
@@ -2652,14 +2698,15 @@ static void draw_placeholder_alt(const char* alt, int alt_len, float x, float y,
     while (n > 0 && ((unsigned char)alt[n] & 0xC0) == 0x80) n--;
     if (n <= 0) return;
     // UNRECORDED alt caption (same rule as macos.m: no record-model ghost).
-    HFONT f = font_for_run(12.0f, 0, 0, 0, 0);
+    float s = g_dpi_scale;
+    HFONT f = font_for_run(12.0f * s, 0, 0, 0, 0);
     HFONT old = f ? (HFONT)SelectObject(g_draw_dc, f) : NULL;
     WCHAR wtmp[128];
     int wn = utf8_to_wide(alt, n, wtmp, 127);
     if (wn > 0 && f) {
         int pbk = SetBkMode(g_draw_dc, TRANSPARENT);
         COLORREF pc = SetTextColor(g_draw_dc, RGB(140, 140, 145));
-        ExtTextOutW(g_draw_dc, (int)(x + 8.0f), (int)(y + h * 0.5f - 7.0f), 0, NULL, wtmp, wn, NULL);
+        ExtTextOutW(g_draw_dc, (int)((x + 8.0f) * s), (int)((y + h * 0.5f - 7.0f) * s), 0, NULL, wtmp, wn, NULL);
         SetBkMode(g_draw_dc, pbk);
         SetTextColor(g_draw_dc, pc);
     }
@@ -2693,7 +2740,10 @@ void platform_draw_image(const char* url, int url_len, float x, float y, float w
     BLENDFUNCTION bf;
     bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0;
     bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
-    AlphaBlend(g_draw_dc, (int)x, (int)y, (int)(w + 0.5f), (int)(h + 0.5f),
+    float s = g_dpi_scale;
+    SetStretchBltMode(g_draw_dc, HALFTONE);
+    SetBrushOrgEx(g_draw_dc, 0, 0, NULL);
+    AlphaBlend(g_draw_dc, (int)(x * s), (int)(y * s), (int)(w * s + 0.5f), (int)(h * s + 0.5f),
                mdc, 0, 0, rec->bw, rec->bh, bf);
     SelectObject(mdc, old);
     DeleteDC(mdc);
@@ -3086,8 +3136,27 @@ int platform_test_watch_active(void) {
 // Find bar (#42): modeless HWND panel (EDIT query + STATIC count). Typing
 // pushes on_find_query; Enter/Shift+Enter cycle via on_find_next; Esc or
 // close dismisses via on_find_closed and returns focus to the reader.
-static HWND g_find_hwnd = NULL, g_find_edit = NULL, g_find_label = NULL;
+static HWND g_find_hwnd = NULL, g_find_edit = NULL, g_find_label = NULL, g_find_hint = NULL;
 static int g_find_had_query = 0;
+static int dpi_px(int dip) { return (int)((float)dip * g_dpi_scale + 0.5f); }
+static void find_bar_apply_dpi(void) {
+    if (!g_find_hwnd) return;
+    if (g_find_font) { DeleteObject(g_find_font); g_find_font = NULL; }
+    int fpx = dpi_px(13);
+    if (fpx < 1) fpx = 1;
+    g_find_font = CreateFontW(-fpx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_NATURAL_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    if (g_find_font) {
+        if (g_find_edit) SendMessageW(g_find_edit, WM_SETFONT, (WPARAM)g_find_font, TRUE);
+        if (g_find_label) SendMessageW(g_find_label, WM_SETFONT, (WPARAM)g_find_font, TRUE);
+        if (g_find_hint) SendMessageW(g_find_hint, WM_SETFONT, (WPARAM)g_find_font, TRUE);
+    }
+    SetWindowPos(g_find_hwnd, NULL, 0, 0, dpi_px(320), dpi_px(104), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (g_find_edit) MoveWindow(g_find_edit, dpi_px(12), dpi_px(14), dpi_px(180), dpi_px(24), TRUE);
+    if (g_find_label) MoveWindow(g_find_label, dpi_px(200), dpi_px(17), dpi_px(108), dpi_px(20), TRUE);
+    if (g_find_hint) MoveWindow(g_find_hint, dpi_px(12), dpi_px(52), dpi_px(296), dpi_px(18), TRUE);
+}
 static void read_find_close(void) {
     if (g_callbacks.on_find_closed) g_callbacks.on_find_closed();
     if (g_find_hwnd) ShowWindow(g_find_hwnd, SW_HIDE);
@@ -3145,23 +3214,24 @@ static void read_find_show(void) {
         wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
         RegisterClassW(&wc);
-        int fw = 320, fh = 104;
+        int fw = dpi_px(320), fh = dpi_px(104);
         RECT wr = { 0, 0, 0, 0 };
         if (g_hwnd) GetWindowRect(g_hwnd, &wr);
-        int fx = wr.right - fw - 24, fy = wr.top + 64;
+        int fx = wr.right - fw - dpi_px(24), fy = wr.top + dpi_px(64);
         if (fx < 0) fx = 0;
         g_find_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"ReadFind", L"Find",
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             fx, fy, fw, fh, g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
         g_find_edit = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-            12, 14, 180, 24, g_find_hwnd, (HMENU)201, GetModuleHandleW(NULL), NULL);
+            dpi_px(12), dpi_px(14), dpi_px(180), dpi_px(24), g_find_hwnd, (HMENU)201, GetModuleHandleW(NULL), NULL);
         g_find_label = CreateWindowExW(0, L"STATIC", L"",
-            WS_CHILD | WS_VISIBLE, 200, 17, 108, 20, g_find_hwnd,
+            WS_CHILD | WS_VISIBLE, dpi_px(200), dpi_px(17), dpi_px(108), dpi_px(20), g_find_hwnd,
             (HMENU)202, GetModuleHandleW(NULL), NULL);
-        CreateWindowExW(0, L"STATIC", L"Enter next, Shift+Enter previous, Esc close",
-            WS_CHILD | WS_VISIBLE, 12, 52, 296, 18, g_find_hwnd,
+        g_find_hint = CreateWindowExW(0, L"STATIC", L"Enter next, Shift+Enter previous, Esc close",
+            WS_CHILD | WS_VISIBLE, dpi_px(12), dpi_px(52), dpi_px(296), dpi_px(18), g_find_hwnd,
             (HMENU)203, GetModuleHandleW(NULL), NULL);
+        find_bar_apply_dpi();
         // Subclass the edit control so Enter/Esc reach us.
         g_find_edit_prev = (WNDPROC)SetWindowLongPtrW(g_find_edit, GWLP_WNDPROC, (LONG_PTR)find_edit_proc);
     }
@@ -3621,6 +3691,19 @@ void platform_sync_theme(int dark) {
 }
 int platform_test_theme_synced(void) { return g_synced_theme_dark; }
 
+static void sync_client_dims(int pw, int ph) {
+    if (pw < 1) pw = 1;
+    if (ph < 1) ph = 1;
+    g_buf_w = pw;
+    g_buf_h = ph;
+    int lw = (int)((float)pw / g_dpi_scale + 0.5f);
+    int lh = (int)((float)ph / g_dpi_scale + 0.5f);
+    if (lw < 1) lw = 1;
+    if (lh < 1) lh = 1;
+    g_view_w = lw;
+    g_view_h_i = lh;
+}
+
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_PAINT: {
@@ -3628,25 +3711,42 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT cr;
         GetClientRect(hwnd, &cr);
-        int w = cr.right - cr.left, h = cr.bottom - cr.top;
-        if (w < 1) w = 1; if (h < 1) h = 1;
-        g_view_w = w; g_view_h_i = h;
-        g_dirty_x = (float)ps.rcPaint.left; g_dirty_y = (float)ps.rcPaint.top;
-        g_dirty_w = (float)(ps.rcPaint.right - ps.rcPaint.left);
-        g_dirty_h = (float)(ps.rcPaint.bottom - ps.rcPaint.top);
+        sync_client_dims(cr.right - cr.left, cr.bottom - cr.top);
+        float inv = 1.0f / g_dpi_scale;
+        g_dirty_x = (float)ps.rcPaint.left * inv;
+        g_dirty_y = (float)ps.rcPaint.top * inv;
+        g_dirty_w = (float)(ps.rcPaint.right - ps.rcPaint.left) * inv;
+        g_dirty_h = (float)(ps.rcPaint.bottom - ps.rcPaint.top) * inv;
         g_dirty_valid = 1;
-        run_draw(w, h);
-        paint_window(hdc, w, h);
+        run_draw(g_view_w, g_view_h_i, g_buf_w, g_buf_h);
+        paint_window(hdc, g_buf_w, g_buf_h);
         g_dirty_valid = 0;
         EndPaint(hwnd, &ps);
         return 0;
     }
     case WM_SIZE: {
-        int w = LOWORD(lp), h = HIWORD(lp);
-        if (w < 1) w = 1; if (h < 1) h = 1;
-        g_view_w = w; g_view_h_i = h;
-        framebuffer_ensure(w, h);
-        if (g_callbacks.on_resize) g_callbacks.on_resize(w, h);
+        sync_client_dims(LOWORD(lp), HIWORD(lp));
+        framebuffer_ensure(g_buf_w, g_buf_h);
+        if (g_callbacks.on_resize) g_callbacks.on_resize(g_view_w, g_view_h_i);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        float ns = (float)HIWORD(wp) / 96.0f;
+        g_dpi_scale = ns < 1.0f ? 1.0f : ns;
+        font_cache_clear();
+        find_bar_apply_dpi();
+        const RECT* sug = (const RECT*)lp;
+        if (sug) {
+            SetWindowPos(hwnd, NULL, sug->left, sug->top,
+                         sug->right - sug->left, sug->bottom - sug->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        sync_client_dims(cr.right - cr.left, cr.bottom - cr.top);
+        framebuffer_ensure(g_buf_w, g_buf_h);
+        if (g_callbacks.on_resize) g_callbacks.on_resize(g_view_w, g_view_h_i);
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     }
@@ -3656,7 +3756,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == WM_ANIM_TICK) { anim_timer_fire(); return 0; }
         break;
     case WM_MOUSEMOVE: {
-        float mx = (float)GET_X_LPARAM(lp), my = (float)GET_Y_LPARAM(lp);
+        float mx = (float)GET_X_LPARAM(lp) / g_dpi_scale;
+        float my = (float)GET_Y_LPARAM(lp) / g_dpi_scale;
         if (wp & MK_LBUTTON) {
             g_mouse_x = mx;
             g_mouse_y = my;
@@ -3676,16 +3777,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (now - last_down < 500) click_n++; else click_n = 1;
         last_down = now;
         clicks = click_n > 3 ? 3 : click_n;
-        mouse_down_at((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), clicks);
+        mouse_down_at((float)GET_X_LPARAM(lp) / g_dpi_scale,
+                      (float)GET_Y_LPARAM(lp) / g_dpi_scale, clicks);
         return 0;
     }
     case WM_LBUTTONUP:
         ReleaseCapture();
-        mouse_up_at((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), 1);
+        mouse_up_at((float)GET_X_LPARAM(lp) / g_dpi_scale,
+                    (float)GET_Y_LPARAM(lp) / g_dpi_scale, 1);
         return 0;
     case WM_LBUTTONDBLCLK: {
-        float mx = (float)GET_X_LPARAM(lp);
-        float my = (float)GET_Y_LPARAM(lp);
+        float mx = (float)GET_X_LPARAM(lp) / g_dpi_scale;
+        float my = (float)GET_Y_LPARAM(lp) / g_dpi_scale;
         float doc_y = my + g_scroll_y;
         for (int q = 0; q < g_text_record_count; q++) {
             QuadTextRecord* rec = &g_text_records[q];
@@ -3713,8 +3816,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         if (lp == 0) GetCursorPos(&pt);
         ScreenToClient(hwnd, &pt);
-        g_mouse_x = (float)pt.x;
-        g_mouse_y = (float)pt.y;
+        g_mouse_x = (float)pt.x / g_dpi_scale;
+        g_mouse_y = (float)pt.y / g_dpi_scale;
         int hovered = scroll_block_at_point(g_mouse_x, g_mouse_y);
         int shift = (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) != 0;
         double now_ms = (double)GetTickCount64();
@@ -3735,8 +3838,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         if (lp == 0) GetCursorPos(&pt);
         ScreenToClient(hwnd, &pt);
-        g_mouse_x = (float)pt.x;
-        g_mouse_y = (float)pt.y;
+        g_mouse_x = (float)pt.x / g_dpi_scale;
+        g_mouse_y = (float)pt.y / g_dpi_scale;
         int hovered = scroll_block_at_point(g_mouse_x, g_mouse_y);
         // Horizontal notch: tilt right (dz>0) scrolls content right (dx<0
         // shifts block_scroll_x up, matching Zig's `- locked.dx`).
@@ -3816,18 +3919,45 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_watch_timer) { KillTimer(hwnd, WM_WATCH_TICK); g_watch_timer = 0; }
         if (g_smooth_timer) { KillTimer(hwnd, WM_READ_TICK); g_smooth_timer = 0; }
         if (g_anim_timer) { KillTimer(hwnd, WM_ANIM_TICK); g_anim_timer = 0; }
-        for (int i = 0; i < FONT_CACHE_SLOTS; i++) {
-            if (g_font_cache[i].font) { DeleteObject(g_font_cache[i].font); g_font_cache[i].font = NULL; }
-        }
-        if (g_copy_font) { DeleteObject(g_copy_font); g_copy_font = NULL; }
+        font_cache_clear();
         PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static void enable_per_monitor_dpi(void) {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef BOOL (WINAPI *PfnSetDpiCtx)(HANDLE);
+        PfnSetDpiCtx pSet = (PfnSetDpiCtx)(void*)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+        if (pSet && pSet((HANDLE)(intptr_t)-4)) return;
+    }
+    SetProcessDPIAware();
+}
+static float query_hwnd_dpi_scale(HWND hwnd) {
+    UINT dpi = 96;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef UINT (WINAPI *PfnGetDpiForWindow)(HWND);
+        PfnGetDpiForWindow pGet = (PfnGetDpiForWindow)(void*)GetProcAddress(u32, "GetDpiForWindow");
+        if (pGet) dpi = pGet(hwnd);
+    }
+    if (dpi == 96) {
+        HDC dc = GetDC(hwnd);
+        if (dc) {
+            int lx = GetDeviceCaps(dc, LOGPIXELSX);
+            if (lx > 0) dpi = (UINT)lx;
+            ReleaseDC(hwnd, dc);
+        }
+    }
+    float s = (float)dpi / 96.0f;
+    return s < 1.0f ? 1.0f : s;
+}
+
 int platform_init(const char* title, int width, int height, PlatformCallbacks callbacks) {
     g_callbacks = callbacks;
+    enable_per_monitor_dpi();
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = wnd_proc;
@@ -3843,12 +3973,20 @@ int platform_init(const char* title, int width, int height, PlatformCallbacks ca
     else wtitle[wn] = 0;
     DWORD style = WS_OVERLAPPEDWINDOW;
     RECT rc = { 0, 0, width, height };
-    AdjustWindowRect(&rc, style, FALSE);
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
     HWND hwnd = CreateWindowExW(0, L"ReadWindow", wtitle, style,
         CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
         NULL, NULL, GetModuleHandleW(NULL), NULL);
     if (!hwnd) return -1;
     g_hwnd = hwnd;
+    g_dpi_scale = query_hwnd_dpi_scale(hwnd);
+    if (g_dpi_scale > 1.0f) {
+        RECT src = { 0, 0, (LONG)((float)width * g_dpi_scale + 0.5f),
+                     (LONG)((float)height * g_dpi_scale + 0.5f) };
+        AdjustWindowRectEx(&src, style, FALSE, 0);
+        SetWindowPos(hwnd, NULL, 0, 0, src.right - src.left, src.bottom - src.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     if (g_watch_armed && !g_watch_timer) {
         g_watch_timer = SetTimer(g_hwnd, WM_WATCH_TICK, 250, NULL);
     }
