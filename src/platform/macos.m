@@ -389,6 +389,10 @@ static void paint_copy_button(CGContextRef ctx);
 static NSFont* diet_body_font(float size, int is_bold, int is_italic);
 static NSFont* diet_heading_font(float size, int is_bold);
 static NSFont* diet_mono_font(float size, int unused);
+// RTL/BiDi slot-fit helpers (defined at end-of-file per SIZE NOTE).
+static int run_has_rtl(const char* text, int len);
+static float rtl_fit_scale(const char* text, int len, float raw_w, float font_size,
+                           int is_bold, int is_italic, int is_mono, int is_heading);
 
 static void register_app_fonts(void) {
     static BOOL registered = NO;
@@ -500,7 +504,7 @@ static NSFont* font_resolve_uncached(float font_size, int is_bold, int is_italic
     NSFont* f = nil;
     if (is_bold && is_italic) {
         f = [NSFont fontWithName:@"IBMPlexSerif-BoldItalic" size:font_size];
-        if (!f) f = [NSFont fontWithName:@"IBMPlexSerif-Bold" size:font_size];
+        if (!f) f = diet_body_font(font_size, 1, 1);
     } else if (is_bold) {
         f = [NSFont fontWithName:@"IBMPlexSerif-Bold" size:font_size];
     } else if (is_italic) {
@@ -549,6 +553,7 @@ typedef struct {
     CGImageRef slice;  // retained no-copy view into g_atlas_img, made once
     float w, h;        // shaped advance incl. trailing space
     float ascent, descent;
+    float scale_x;     // <= 1.0 horizontal fit for overflowing RTL runs
     short ax, ay, aw, ah; // atlas UV rect in device px (aw==0 => not rasterized)
     uint8_t occupied;
 } ShapedEntry;
@@ -758,7 +763,8 @@ static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
             NSString* rstr = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
             if (rstr) {
                 NSFont* rfont = get_font_for_style(font_size, is_bold, is_italic, is_mono, is_heading);
-                shape_rasterize_entry(e, rfont, rstr, heading_kern_pts(font_size, is_heading));
+                float rkern = run_has_rtl(text, len) ? 0.0f : heading_kern_pts(font_size, is_heading);
+                shape_rasterize_entry(e, rfont, rstr, rkern);
             }
         }
         return e;
@@ -768,12 +774,16 @@ static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
     NSString* str = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
     if (!str) return NULL;
     NSFont* nsFont = get_font_for_style(font_size, is_bold, is_italic, is_mono, is_heading);
-    CTLineRef line = ctline_with_font(str, nsFont, NULL, heading_kern_pts(font_size, is_heading));
+    int is_rtl = run_has_rtl(text, len);
+    float kern = is_rtl ? 0.0f : heading_kern_pts(font_size, is_heading);
+    CTLineRef line = ctline_with_font(str, nsFont, NULL, kern);
     if (!line) return NULL;
 
     CGFloat ascent, descent, leading;
     double mw = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
     double trailing = CTLineGetTrailingWhitespaceWidth(line);
+    float raw_w = (float)(mw + trailing);
+    float sx = is_rtl ? rtl_fit_scale(text, len, raw_w, font_size, is_bold, is_italic, is_mono, is_heading) : 1.0f;
 
     if (e->occupied) {
         if (e->line) CFRelease(e->line);
@@ -783,15 +793,16 @@ static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
     e->len = len;
     memcpy(e->head, text, len < 8 ? len : 8);
     e->line = line; // retained by Create; cache owns it now
-    e->w = (float)(mw + trailing);
+    e->w = raw_w * sx;
     e->h = (float)(ascent + descent);
     e->ascent = (float)ascent;
     e->descent = (float)descent;
+    e->scale_x = sx;
     e->aw = 0;
     e->ah = 0;
     e->occupied = 1;
 
-    if (rasterize) shape_rasterize_entry(e, nsFont, str, heading_kern_pts(font_size, is_heading));
+    if (rasterize) shape_rasterize_entry(e, nsFont, str, kern);
     return e;
 }
 
@@ -844,9 +855,10 @@ static void shape_rasterize_entry(ShapedEntry* e, NSFont* nsFont, NSString* str,
     // Crisp masks: the baseline lands on an integer device row. A fractional
     // ascent leaves every coverage edge straddling two device rows, and that
     // softness is baked into the mask on every blit thereafter.
+    float sx = (e->scale_x > 0.0f && e->scale_x < 1.0f) ? e->scale_x : 1.0f;
     CGContextSaveGState(g_atlas_ctx);
     CGContextTranslateCTM(g_atlas_ctx, ax, roundf(ay + (float)ph - e->ascent * RASTER_SCALE));
-    CGContextScaleCTM(g_atlas_ctx, (float)RASTER_SCALE, (float)RASTER_SCALE);
+    CGContextScaleCTM(g_atlas_ctx, (float)RASTER_SCALE * sx, (float)RASTER_SCALE);
     CGContextSetTextPosition(g_atlas_ctx, 0, 0);
     CTLineDraw(wline, g_atlas_ctx);
     CGContextRestoreGState(g_atlas_ctx);
@@ -3055,25 +3067,35 @@ static __attribute__((noinline)) void draw_text_legacy(CGContextRef ctx, const c
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
     CGFloat components[4] = { r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f };
     CGColorRef fontColor = CGColorCreate(colorSpace, components);
-    CTLineRef ctLine = ctline_with_font(str, nsFont, fontColor, heading_kern_pts(font_size, is_heading));
+    int is_rtl = run_has_rtl(text, len);
+    float kern = is_rtl ? 0.0f : heading_kern_pts(font_size, is_heading);
+    CTLineRef ctLine = ctline_with_font(str, nsFont, fontColor, kern);
+    float sx = 1.0f;
     float ul_w = -1.0f;
     float ul_h = 0.0f;
-    if (ctLine && do_record) {
+    if (ctLine && (do_record || is_rtl)) {
         // Uncacheable run: measure for the record. The shaped call site
         // already recorded exact dims, so it passes do_record=0 and skips
-        // these two CoreText queries on every 1x frame.
+        // these two CoreText queries on every 1x frame (RTL runs still
+        // measure once to fit overflowing glyphs inside the layout slot).
         CGFloat ascent, descent, leading;
         double measuredWidth = CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading);
         double trailing = CTLineGetTrailingWhitespaceWidth(ctLine);
-        ul_w = (float)(measuredWidth + trailing);
-        ul_h = (float)(ascent + descent);
-        record_text_quad(text, len, x, y, ul_w, ul_h,
-                         font_size, is_bold, is_italic, is_mono, is_heading, link_url, link_url_len);
+        float raw_w = (float)(measuredWidth + trailing);
+        if (is_rtl) {
+            sx = rtl_fit_scale(text, len, raw_w, font_size, is_bold, is_italic, is_mono, is_heading);
+        }
+        if (do_record) {
+            ul_w = raw_w * sx;
+            ul_h = (float)(ascent + descent);
+            record_text_quad(text, len, x, y, ul_w, ul_h,
+                             font_size, is_bold, is_italic, is_mono, is_heading, link_url, link_url_len);
+        }
     }
     if (ctLine) {
         CGContextSaveGState(ctx);
         CGContextTranslateCTM(ctx, x, y + font_size * 0.85f);
-        CGContextScaleCTM(ctx, 1.0f, -1.0f);
+        CGContextScaleCTM(ctx, sx, -1.0f);
         CGContextSetTextPosition(ctx, 0, 0);
         CTLineDraw(ctLine, ctx);
         CGContextRestoreGState(ctx);
@@ -5285,11 +5307,78 @@ static NSFont* diet_body_font(float size, int is_bold, int is_italic) {
     NSFontTraitMask traits = 0;
     if (is_bold) traits |= NSBoldFontMask;
     if (is_italic) traits |= NSItalicFontMask;
-    NSFont* f = diet_traits_font(@"IBM Plex Serif", traits, size, is_bold ? 9 : 5);
-    if (f) return f;
+    // Only Regular/Bold/Italic ship for IBM Plex Serif (no BoldItalic TTF),
+    // so skip IBM Plex Serif for bold+italic — otherwise diet_traits_font
+    // falls back to upright Regular/Bold instead of resolving Georgia-BoldItalic.
+    if (!(is_bold && is_italic)) {
+        NSFont* f = diet_traits_font(@"IBM Plex Serif", traits, size, is_bold ? 9 : 5);
+        if (f) return f;
+    }
     // Legacy serif rung (was four Georgia PostScript literals): the
     // family+traits form resolves Bold/Italic/BoldItalic the same way.
-    return diet_traits_font(@"Georgia", traits, size, is_bold ? 9 : 5);
+    NSFont* g = diet_traits_font(@"Georgia", traits, size, is_bold ? 9 : 5);
+    if (g) return g;
+    if (is_bold && is_italic) {
+        return [NSFont fontWithName:@"IBMPlexSerif-Bold" size:size];
+    }
+    return nil;
+}
+
+// Detect Hebrew/Arabic RTL codepoints (mirrors src/core/bidi.zig ranges).
+// Kept at EOF per SIZE NOTE.
+static int run_has_rtl(const char* text, int len) {
+    for (int i = 0; i < len; ) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x80) { i++; continue; }
+        unsigned int cp = 0;
+        int adv = 1;
+        if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+            cp = ((unsigned int)(c & 0x1F) << 6) | ((unsigned char)text[i + 1] & 0x3F);
+            adv = 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+            cp = ((unsigned int)(c & 0x0F) << 12) |
+                 (((unsigned int)(unsigned char)text[i + 1] & 0x3F) << 6) |
+                 ((unsigned char)text[i + 2] & 0x3F);
+            adv = 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+            adv = 4;
+        }
+        if ((cp >= 0x0590 && cp <= 0x05FF) ||
+            (cp >= 0x0600 && cp <= 0x08FF) ||
+            (cp >= 0xFB1D && cp <= 0xFDFD) ||
+            (cp >= 0xFE70 && cp <= 0xFEFC)) return 1;
+        i += adv;
+    }
+    return 0;
+}
+
+// Horizontal fit factor (<= 1.0) so RTL fallback faces (Arial Hebrew, Geeza Pro)
+// never overflow the word slot allocated by viewport.zig:measureTextEx and
+// collapse inter-word spaces or collide with adjacent words.
+static float rtl_fit_scale(const char* text, int len, float raw_w, float font_size,
+                           int is_bold, int is_italic, int is_mono, int is_heading) {
+    if (raw_w <= 0.0f || font_size <= 0.0f) return 1.0f;
+    float budget;
+    if (is_mono) {
+        budget = (float)len * font_size * 0.60f;
+    } else {
+        float non_ascii = is_heading ? 0.239f : (is_italic && !is_bold ? 0.212f : 0.232f);
+        float space_em  = is_heading ? 0.220f : non_ascii;
+        float sum = 0.0f;
+        for (int i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)text[i];
+            if (c >= 0x80) sum += non_ascii;
+            else if (c == ' ') sum += space_em;
+            else if (c == '.' || c == ',' || c == ':' || c == ';' || c == '!' || c == '\'') sum += 0.268f;
+            else sum += 0.500f;
+        }
+        budget = sum * font_size;
+    }
+    if (budget > 0.0f && raw_w > budget) {
+        float sx = budget / raw_w;
+        return sx < 0.50f ? 0.50f : sx;
+    }
+    return 1.0f;
 }
 
 static NSFont* diet_heading_font(float size, int is_bold) {

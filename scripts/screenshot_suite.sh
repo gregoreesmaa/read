@@ -14,10 +14,12 @@ suite_cache_root() {
     case "$(uname -s)" in
         MINGW*|MSYS*|CYGWIN*)
             # Windows: the exe never sees MSYS's HOME/TMPDIR synthesis, so
-            # pluginCacheRoot falls to "/tmp/..." which normalize_path
-            # drive-roots to C:\tmp (GitHub runners and dev boxes are C:).
-            # MSYS's own /tmp lives elsewhere — seeding there never resolves.
-            printf '/c/tmp/read-plugin-cache'
+            # pluginCacheRoot falls to "/tmp/..." which resolves against the
+            # current working directory's drive (C: on dev boxes, D: on GitHub
+            # Actions runners). Derive the drive letter from pwd -W so seeding
+            # lands on the exact volume read-test.exe probes.
+            drv=$(pwd -W | cut -c1 | tr 'A-Z' 'a-z')
+            printf '/%s/tmp/read-plugin-cache' "$drv"
             ;;
         *)
             if [ -n "${HOME:-}" ]; then printf '%s/Library/Caches' "$HOME";
@@ -78,6 +80,14 @@ run_slim() {
     fi
     READ_LIVE_MATH=1 ./zig-out/bin/read-test --screenshot "$OUTPUT_DIR/math.png" test_cases/math.md
     READ_LIVE_MATH=1 ./zig-out/bin/read-test --screenshot "$OUTPUT_DIR/math_scrolled.png" --scroll 400 test_cases/math.md
+    READ_LIVE_MATH=1 ./zig-out/bin/read-test --screenshot "$OUTPUT_DIR/math_gallery.png" test_cases/math_gallery.md
+    READ_LIVE_MATH=1 ./zig-out/bin/read-test --screenshot "$OUTPUT_DIR/math_gallery_delimiters.png" --scroll 900 test_cases/math_gallery.md
+    READ_LIVE_MATH=1 ./zig-out/bin/read-test --screenshot "$OUTPUT_DIR/showcase_top.png" --settle-images showcase.md
+    READ_LIVE_MATH=1 ./zig-out/bin/read-test --screenshot "$OUTPUT_DIR/showcase_light.png" --light --settle-images showcase.md
+    ./zig-out/bin/read-test --screenshot "$OUTPUT_DIR/showcase_find.png" --find=Markdown showcase.md
+    ./zig-out/bin/read-test --screenshot "$OUTPUT_DIR/showcase_select.png" --select 320,260,680,340 showcase.md
+    ./zig-out/bin/read-test --screenshot "$OUTPUT_DIR/showcase_help.png" --help-overlay showcase.md
+    ./zig-out/bin/read-test --screenshot "$OUTPUT_DIR/showcase_images.png" --scroll 5600 --settle-images showcase.md
     # Plugin seeds (same fence-hash + cache pre-seed as the full flow;
     # one renderer per shot, initial fold only).
     command -v python3 >/dev/null 2>&1 || { echo "FAIL: slim needs python3 for fence hashing" >&2; exit 1; }

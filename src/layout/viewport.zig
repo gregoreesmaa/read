@@ -3496,11 +3496,30 @@ fn flowListSubParagraphs(
 /// Checkbox adornment shared by top-level and quoted task items.
 fn emitCheckbox(ux: *UnitCx, tx: f32, y: f32, checked: bool) void {
     if (y + ux.config.line_height < 0 or y > ux.vp_bottom) return;
-    emitCmd(ux, .{
-        .kind = .fill_rect,
-        .rect = .{ .x = tx, .y = y + 4.0, .w = 16.0, .h = 16.0 },
-        .color = if (checked) ux.theme.accent else ux.theme.code_bg,
-    });
+    if (checked) {
+        emitCmd(ux, .{
+            .kind = .fill_rect,
+            .rect = .{ .x = tx, .y = y + 4.0, .w = 16.0, .h = 16.0 },
+            .color = ux.theme.accent,
+        });
+    } else {
+        // Subtle 1px border so unchecked boxes stay clearly visible on dark
+        // and light backgrounds without overpowering adjacent text.
+        const border_color = if (ux.config.is_dark_theme)
+            Color{ .r = 130, .g = 130, .b = 145, .a = 140 }
+        else
+            Color{ .r = 120, .g = 120, .b = 130, .a = 128 };
+        emitCmd(ux, .{
+            .kind = .fill_rect,
+            .rect = .{ .x = tx, .y = y + 4.0, .w = 16.0, .h = 16.0 },
+            .color = border_color,
+        });
+        emitCmd(ux, .{
+            .kind = .fill_rect,
+            .rect = .{ .x = tx + 1.0, .y = y + 5.0, .w = 14.0, .h = 14.0 },
+            .color = ux.theme.code_bg,
+        });
+    }
     emitCmd(ux, .{
         .kind = .text_run,
         .rect = .{ .x = tx + 3.0, .y = y + 2.0, .w = 14.0, .h = 16.0 },
@@ -5872,8 +5891,9 @@ pub fn renderViewportCore(
                         cur_col_x += this_col_w;
                     }
 
-                    // Row divider line
-                    if (cmd_count < commands_out.len) {
+                    // Row divider line (skip when the next row is a separator row to avoid a double rule)
+                    const next_is_sep = (r_idx + 1 < scan_i) and isTableSepRow(bytes[lines[r_idx + 1].offset..][0..lines[r_idx + 1].len]);
+                    if (!next_is_sep and cmd_count < commands_out.len) {
                         commands_out[cmd_count] = .{
                             .kind = .line,
                             .rect = .{ .x = content_x - cur_scroll_x, .y = row_y + row_h - 2.0, .w = @max(content_width, total_measured_w), .h = 1.0 },
@@ -5886,13 +5906,16 @@ pub fn renderViewportCore(
                 }
 
                 // Scroll affordance shadows over the row cells, inside the clip.
+                // Clamp height to actual rendered table bottom (row_y - 1.0) so
+                // separator rows (8px vs row_h) never cause shadow overhang.
+                const shadow_h = @max(0.0, row_y - cur_y) + 1.0;
                 emitScrollShadows(
                     commands_out,
                     &cmd_count,
                     content_x - 4.0,
                     cur_y - 2.0,
                     content_width + 8.0,
-                    table_h + 4.0,
+                    shadow_h,
                     cur_scroll_x,
                     max_scroll_x,
                     config.is_dark_theme,

@@ -3194,6 +3194,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     g_dump_commands = true;
                 } else if (std.mem.eql(u8, arg, "--settle-images")) {
                     settle_images_ms = 3000;
+                } else if (std.mem.eql(u8, arg, "--light")) {
+                    g_app.is_dark_theme = false;
+                    g_app.theme_override = false;
+                } else if (std.mem.eql(u8, arg, "--help-overlay")) {
+                    g_show_help = true;
                 } else if (std.mem.startsWith(u8, arg, "--probe-px=")) {
                     var it = std.mem.splitScalar(u8, arg["--probe-px=".len..], ',');
                     const qx = std.fmt.parseInt(c_int, it.next() orelse "0", 10) catch 0;

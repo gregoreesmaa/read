@@ -394,6 +394,8 @@ static FT_Face face_for_style(int is_bold, int is_italic, int is_mono, int is_he
     register_app_fonts();
     if (is_mono && g_face_mono) return g_face_mono;
     if (is_heading && g_face_head) return g_face_head;
+    // No BoldItalic asset: bold+italic uses Italic face + FT_Outline_Embolden.
+    if (is_bold && is_italic && g_face_italic) return g_face_italic;
     if (is_bold && g_face_bold) return g_face_bold;
     if (is_italic && g_face_italic) return g_face_italic;
     if (g_face_body) return g_face_body;
@@ -419,9 +421,9 @@ static FbEntry fb_cache[FB_CACHE_CAP];
 static FT_Face fb_face_for(uint32_t cp, int is_mono) {
     if (!g_fc || !g_ft) return NULL;
     const char* fam = is_mono ? "DejaVu Sans Mono" : "DejaVu Serif";
-    uint32_t key = (cp & 0xFFFFFF00u) | (is_mono ? 1u : 0u);
+    uint32_t key = (cp & 0xFFFFFF80u) | (is_mono ? 1u : 0u);
     FbEntry* e = &fb_cache[key % FB_CACHE_CAP];
-    if (e->occupied && e->key == key) return e->face;
+    if (e->occupied && e->key == key && e->face && FT_Get_Char_Index(e->face, cp) != 0) return e->face;
     FcPattern* pat = FcPatternCreate();
     if (!pat) return NULL;
     FcPatternAddString(pat, FC_FAMILY, (const FcChar8*)fam);
@@ -479,9 +481,9 @@ typedef struct {
     uint64_t key;
     short ax, ay;      // atlas origin in px (aw==0 => not rasterized)
     short aw, ah;
-    short adv;         // advance in atlas px (==26.6>>6 at raster scale 1)
+    short left;        // bitmap_left at rasterization
     short top;         // bitmap_top at rasterization
-    short adv_ip;      // advance in integer device px (layout step)
+    short adv_26_6;    // unhinted 26.6 horizontal advance
     uint8_t occupied;
 } GlyphEntry;
 
@@ -493,14 +495,19 @@ static uint64_t g_shape_hits = 0, g_shape_misses = 0, g_atlas_flushes = 0;
 // --force-scale). Headless PNGs always encode at 1x.
 static float g_output_scale = 1.0f;
 
+// Lossless packed key: (px_size:16 << 40) | (style:8 << 32) | (cp:32).
+// Exact key equality eliminates hash collisions across weights/styles/sizes.
 static uint64_t glyph_key(uint32_t cp, int style, int px_size) {
-    uint64_t h = 0xcbf29ce484222325ULL;
-    uint64_t tail = ((uint64_t)(uint32_t)style << 32) | (uint32_t)cp ^ ((uint64_t)(uint32_t)px_size << 32);
-    for (int i = 0; i < 8; i++) {
-        h ^= (unsigned char)(tail >> (i * 8));
-        h *= 0x100000001b3ULL;
-    }
-    return h;
+    return ((uint64_t)(uint32_t)(px_size & 0xFFFF) << 40) |
+           ((uint64_t)(uint32_t)(style & 0xFF) << 32) |
+           (uint64_t)cp;
+}
+
+static size_t glyph_bucket(uint64_t key) {
+    uint64_t h = key ^ (key >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (size_t)(h & (GLYPH_CACHE_CAP - 1));
 }
 
 static int atlas_alloc(int pw, int ph, short* out_x, short* out_y) {
@@ -558,7 +565,7 @@ static uint32_t utf8_next(const char* s, int len, int* idx) {
 // fontconfig fallback) into the atlas. Returns the cache entry or NULL.
 static GlyphEntry* glyph_ensure(uint32_t cp, int style, int px, int is_mono_face) {
     uint64_t key = glyph_key(cp, style, px);
-    GlyphEntry* e = &g_glyph_cache[key % GLYPH_CACHE_CAP];
+    GlyphEntry* e = &g_glyph_cache[glyph_bucket(key)];
     if (e->occupied && e->key == key) { g_shape_hits++; return e; }
     g_shape_misses++;
     if (!g_ft) return NULL;
@@ -570,25 +577,27 @@ static GlyphEntry* glyph_ensure(uint32_t cp, int style, int px, int is_mono_face
     }
     if (!face || !gi) return NULL;
     if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)px) != 0) return NULL;
-    // Bold synthesis for the Plex Bold face is native; faux-bold the
-    // fallback/mono faces lightly like the mac double-strike path.
-    // Headings (issue #401 fixC): the variable Space Grotesk pin above can
-    // still read thin at 1x grayscale even when wght=700 holds (grayscale
-    // stem coverage, not a missed pin), so embolden heading outlines at
-    // raster time — FT_Outline_Embolden at ~1/64 em, atlas-time only,
-    // zero-alloc, keyed by the heading style bit already in the cache key.
-    // Implements the linux.c:554-555 comment for real.
-    int do_embolden = (style & 8) && face == g_face_head;
-    if (do_embolden) {
-        if (FT_Load_Glyph(face, gi, FT_LOAD_DEFAULT) != 0) return NULL;
-        // 1/64 em in 26.6 outline units: 1em = px*64 units, so 1/64 em =
-        // px units (≈0.27px at 17px). Ink grows, advance untouched, so the
-        // Zig-side Light-metrics tables stay the source of truth.
-        FT_Pos strength = (FT_Pos)px;
-        if (strength < 1) strength = 1;
-        FT_Outline_Embolden(&face->glyph->outline, strength);
+    // Unhinted outlines match macOS CoreText metrics (viewport.zig tables)
+    // and avoid per-glyph integer-advance drift that collapses word spaces.
+    // Embolden headings (Space Grotesk stem coverage) and synthetic-bold
+    // runs (bold+italic, bold mono, bold/heading fallback faces like Hebrew).
+    int do_embolden = ((style & 1) || (style & 8)) && (face != g_face_bold);
+    int do_oblique = (style & 2) && (face != g_face_italic);
+    if (do_embolden || do_oblique) {
+        if (FT_Load_Glyph(face, gi, FT_LOAD_NO_HINTING) != 0) return NULL;
+        if (face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+            if (do_oblique) {
+                FT_Matrix m = { 0x10000L, 0x03666L, 0L, 0x10000L };
+                FT_Outline_Transform(&face->glyph->outline, &m);
+            }
+            if (do_embolden) {
+                FT_Pos strength = (face == g_face_head) ? (FT_Pos)px : (FT_Pos)(px * 2);
+                if (strength < 1) strength = 1;
+                FT_Outline_Embolden(&face->glyph->outline, strength);
+            }
+        }
         if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) != 0) return NULL;
-    } else if (FT_Load_Glyph(face, gi, FT_LOAD_RENDER) != 0) return NULL;
+    } else if (FT_Load_Glyph(face, gi, FT_LOAD_NO_HINTING | FT_LOAD_RENDER) != 0) return NULL;
     FT_Bitmap* bm = &face->glyph->bitmap;
     int pw = (int)bm->width, ph = (int)bm->rows;
     atlas_ensure();
@@ -606,11 +615,82 @@ static GlyphEntry* glyph_ensure(uint32_t cp, int style, int px, int is_mono_face
     e->key = key;
     e->ax = ax; e->ay = ay;
     e->aw = (short)pw; e->ah = (short)ph;
-    e->adv = (short)(face->glyph->advance.x >> 6);
+    e->left = (short)face->glyph->bitmap_left;
     e->top = (short)face->glyph->bitmap_top;
-    e->adv_ip = (short)((face->glyph->advance.x + 32) >> 6);
+    FT_Pos adv = face->glyph->advance.x;
+    if (adv > 32767) adv = 32767;
+    if (adv < -32768) adv = -32768;
+    e->adv_26_6 = (short)adv;
     e->occupied = 1;
     return e;
+}
+
+// Compact Arabic Presentation Forms-B contextual shaper (U+0621..U+064A +
+// Lam-Alef ligatures). High byte = join type (0=none, 1=right, 2=dual,
+// 3=tatweel); low byte = offset from U+FE80.
+static const uint16_t k_ar_forms[42] = {
+    0x0000, 0x0101, 0x0103, 0x0105, 0x0107, 0x0209, 0x010D, 0x020F,
+    0x0113, 0x0215, 0x0219, 0x021D, 0x0221, 0x0225, 0x0129, 0x012B,
+    0x012D, 0x012F, 0x0231, 0x0235, 0x0239, 0x023D, 0x0241, 0x0245,
+    0x0249, 0x024D, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0300,
+    0x0251, 0x0255, 0x0259, 0x025D, 0x0261, 0x0265, 0x0269, 0x016D,
+    0x016F, 0x0271,
+};
+
+static int ar_is_transparent(uint32_t cp) {
+    return (cp >= 0x064Bu && cp <= 0x065Fu) || cp == 0x0670u;
+}
+
+static int ar_join_type(uint32_t cp) {
+    if (cp < 0x0621u || cp > 0x064Au) return 0;
+    return (int)(k_ar_forms[cp - 0x0621u] >> 8);
+}
+
+static int ar_shape(const uint32_t* in, int n, uint32_t* out) {
+    int out_n = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t cp = in[i];
+        int jt = ar_join_type(cp);
+        if (jt == 0 || jt == 3) {
+            out[out_n++] = cp;
+            continue;
+        }
+        int p = i - 1;
+        while (p >= 0 && ar_is_transparent(in[p])) p--;
+        int prev_l = (p >= 0 && ar_join_type(in[p]) >= 2);
+        // Mandatory Lam-Alef ligatures (U+0644 + Alef variant).
+        if (cp == 0x0644u && i + 1 < n) {
+            uint32_t nx = in[i + 1];
+            uint32_t lig = 0;
+            if (nx == 0x0622u) lig = 0xFEF5u;
+            else if (nx == 0x0623u) lig = 0xFEF7u;
+            else if (nx == 0x0625u) lig = 0xFEF9u;
+            else if (nx == 0x0627u) lig = 0xFEFBu;
+            if (lig) {
+                out[out_n++] = lig + (prev_l ? 1u : 0u);
+                i++;
+                continue;
+            }
+        }
+        int q = i + 1;
+        while (q < n && ar_is_transparent(in[q])) q++;
+        int next_r = (q < n && ar_join_type(in[q]) >= 1);
+        uint32_t iso = 0xFE80u + (k_ar_forms[cp - 0x0621u] & 0xFFu);
+        uint32_t off = 0;
+        if (jt == 1) off = prev_l ? 1u : 0u;
+        else off = (prev_l && next_r) ? 3u : (next_r ? 2u : (prev_l ? 1u : 0u));
+        out[out_n++] = iso + off;
+    }
+    return out_n;
+}
+
+// Per-glyph horizontal step matching viewport.zig (heading word space 0.22em
+// and tracking -0.015em; unhinted fractional advance scaled to font_size).
+static float glyph_step(uint32_t cp, GlyphEntry* e, float font_size, float scale, int is_heading) {
+    if (is_heading && cp == ' ') return font_size * 0.22f;
+    float adv = e ? ((float)e->adv_26_6 / 64.0f) * scale : font_size * 0.5f;
+    if (is_heading) adv += -0.015f * font_size;
+    return adv;
 }
 
 // Advance-walk measurement of a run (px at font_size). Heading tracking
@@ -620,24 +700,18 @@ static float run_advance(const char* text, int len, float font_size,
     if (!text || len <= 0 || font_size <= 0) return 0.0f;
     int px = (int)(font_size + 0.5f);
     if (px < 1) px = 1;
+    float scale = font_size / (float)px;
     int style = style_bits(is_bold, is_italic, is_mono, is_heading);
-    float tracking = is_heading ? -0.015f * font_size : 0.0f;
     float total = 0.0f;
     int idx = 0;
-    int n = 0;
     while (idx < len) {
         uint32_t cp = utf8_next(text, len, &idx);
         // Zero-width space / soft hyphen: shaping parity with the measure
         // side in viewport.zig (no advance contribution).
         if (cp == 0x200B || cp == 0x00AD) continue;
         GlyphEntry* e = glyph_ensure(cp, style, px, is_mono);
-        float adv = e ? (float)e->adv_ip : font_size * 0.5f;
-        total += adv;
-        if (is_heading) total += tracking;
-        n++;
+        total += glyph_step(cp, e, font_size, scale, is_heading);
     }
-    // No trailing-space strip: advances already exclude line trailing.
-    (void)n;
     return total;
 }
 
@@ -656,30 +730,23 @@ static int get_char_index_at_x(QuadTextRecord* rec, float x_offset) {
     if (x_offset >= rec->w) return rec->len;
     int px = (int)(rec->font_size + 0.5f);
     if (px < 1) px = 1;
+    float scale = rec->font_size / (float)px;
     int style = style_bits(rec->is_bold, rec->is_italic, rec->is_mono, rec->is_heading);
-    float tracking = rec->is_heading ? -0.015f * rec->font_size : 0.0f;
     float x = 0.0f;
     int idx = 0;
-    int best = 0;
-    float best_d = x_offset; // distance to leading edge of first char
     while (idx < rec->len) {
         int start = idx;
         uint32_t cp = utf8_next(rec->text, rec->len, &idx);
         if (cp == 0x200B || cp == 0x00AD) continue;
         float mid = x;
         GlyphEntry* e = glyph_ensure(cp, style, px, rec->is_mono);
-        float adv = e ? (float)e->adv_ip : rec->font_size * 0.5f;
+        float adv = glyph_step(cp, e, rec->font_size, scale, rec->is_heading);
         x += adv;
-        if (rec->is_heading) x += tracking;
         // Leading-edge bias (CoreText parity): the boundary belongs to the
         // char whose leading half contains the point.
-        float d = x_offset - (mid + adv * 0.5f);
-        if (d < 0) d = -d;
         if (x_offset <= mid + adv) {
-            // Choose start vs end by half.
             return (x_offset - mid < adv * 0.5f) ? start : idx;
         }
-        (void)best; (void)best_d;
     }
     return rec->len;
 }
@@ -691,17 +758,15 @@ static float get_x_for_char_index(QuadTextRecord* rec, int char_idx) {
     if (char_idx >= rec->len) return rec->w;
     int px = (int)(rec->font_size + 0.5f);
     if (px < 1) px = 1;
+    float scale = rec->font_size / (float)px;
     int style = style_bits(rec->is_bold, rec->is_italic, rec->is_mono, rec->is_heading);
-    float tracking = rec->is_heading ? -0.015f * rec->font_size : 0.0f;
     float x = 0.0f;
     int idx = 0;
     while (idx < char_idx && idx < rec->len) {
         uint32_t cp = utf8_next(rec->text, rec->len, &idx);
         if (cp == 0x200B || cp == 0x00AD) continue;
         GlyphEntry* e = glyph_ensure(cp, style, px, rec->is_mono);
-        float adv = e ? (float)e->adv_ip : rec->font_size * 0.5f;
-        x += adv;
-        if (rec->is_heading) x += tracking;
+        x += glyph_step(cp, e, rec->font_size, scale, rec->is_heading);
     }
     return x;
 }
@@ -836,30 +901,21 @@ static void draw_run_pixels(const char* text, int len, float x, float y, float f
                             int is_bold, int is_italic, int is_mono, int is_heading,
                             unsigned char r, unsigned char gg, unsigned char b, unsigned char a) {
     if (!text || len <= 0 || font_size <= 0) return;
-    int px = (int)(font_size * g_output_scale + 0.5f);
+    int px = (int)(font_size + 0.5f);
     if (px < 1) px = 1;
-    // Ink top: FreeType bitmap_top is relative to the baseline; baseline =
-    // y + size*0.85 (macos geometry), ascent from the face.
+    float scale = font_size / (float)px;
     FT_Face face = face_for_style(is_bold, is_italic, is_mono, is_heading);
-    float ascent = font_size * 0.85f;
-    if (face) {
-        if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)px) == 0 && face->size)
-            ascent = (float)face->size->metrics.ascender / 64.0f / g_output_scale;
-    }
+    int has_kern = (face && !is_mono && FT_HAS_KERNING(face));
+    if (has_kern) FT_Set_Pixel_Sizes(face, 0, (FT_UInt)px);
     float pen = x;
-    float tracking = is_heading ? -0.015f * font_size : 0.0f;
     float baseline = y + font_size * 0.85f;
     int style = style_bits(is_bold, is_italic, is_mono, is_heading);
-    // Snap origin to the device grid (crisp blits: same rationale as the
-    // macos dest snap).
-    float pen_snap = roundf(pen * g_output_scale) / g_output_scale;
-    pen = pen_snap;
-    // Decode UTF-8 codepoints; reverse RTL runs (Hebrew/Arabic) so
-    // FreeType's left-to-right pen draws them in visual right-to-left order.
-    uint32_t cps[1024];
+    // Decode UTF-8 codepoints; shape Arabic contextual forms and reverse RTL
+    // runs (Hebrew/Arabic) so FreeType's left-to-right pen draws visual RTL.
+    uint32_t raw_cps[1024], cps[1024];
     int idx = 0;
     while (idx < len) {
-        int n = 0, is_rtl = 0;
+        int n = 0, is_rtl = 0, has_ar = 0;
         while (idx < len && n < 1024) {
             uint32_t cp = utf8_next(text, len, &idx);
             if (cp == 0x200B || cp == 0x00AD) continue;
@@ -867,26 +923,39 @@ static void draw_run_pixels(const char* text, int len, float x, float y, float f
                 (cp >= 0x0600u && cp <= 0x06FFu) ||
                 (cp >= 0xFB1Du && cp <= 0xFEFCu))
                 is_rtl = 1;
-            cps[n++] = cp;
+            if (cp >= 0x0621u && cp <= 0x064Au) has_ar = 1;
+            raw_cps[n++] = cp;
+        }
+        uint32_t* draw_cps = raw_cps;
+        if (has_ar) {
+            n = ar_shape(raw_cps, n, cps);
+            draw_cps = cps;
         }
         if (is_rtl) {
             for (int l = 0, hi = n - 1; l < hi; l++, hi--) {
-                uint32_t tmp = cps[l]; cps[l] = cps[hi]; cps[hi] = tmp;
+                uint32_t tmp = draw_cps[l]; draw_cps[l] = draw_cps[hi]; draw_cps[hi] = tmp;
             }
         }
+        FT_UInt prev_gi = 0;
         for (int i = 0; i < n; i++) {
-            GlyphEntry* e = glyph_ensure(cps[i], style, (int)(font_size + 0.5f), is_mono);
-            if (!e) {
-                pen += font_size * 0.5f;
-                continue;
+            uint32_t cp = draw_cps[i];
+            if (has_kern) {
+                FT_UInt gi = FT_Get_Char_Index(face, cp);
+                if (prev_gi && gi) {
+                    FT_Vector kv;
+                    if (FT_Get_Kerning(face, prev_gi, gi, FT_KERNING_UNFITTED, &kv) == 0)
+                        pen += ((float)kv.x / 64.0f) * scale;
+                }
+                prev_gi = gi;
             }
-            // Device-space glyph origin: pen + (bitmap_left, baseline - top).
-            float gtop = (float)e->top;
-            int gx = (int)floorf(pen);
-            int gy = (int)floorf(baseline - gtop);
-            blit_glyph(gx, gy, e, r, gg, b, a);
-            pen += (float)e->adv_ip;
-            if (is_heading) pen += tracking;
+            GlyphEntry* e = glyph_ensure(cp, style, px, is_mono);
+            if (e && e->aw > 0) {
+                // Device-space glyph origin: pen + (bitmap_left, baseline - top).
+                int gx = (int)floorf(pen + 0.5f) + (int)e->left;
+                int gy = (int)floorf(baseline - (float)e->top + 0.5f);
+                blit_glyph(gx, gy, e, r, gg, b, a);
+            }
+            pen += glyph_step(cp, e, font_size, scale, is_heading);
         }
     }
 }
@@ -1243,15 +1312,35 @@ void platform_draw_pill(float x, float y, float w, float h, float radius,
     int saved_w = g_win_w, saved_h = g_win_h;
     g_canvas_px = g_draw_px; g_win_w = g_draw_w; g_win_h = g_draw_h;
     float r = fminf_(radius, fminf_(w, h) * 0.5f);
-    // Fill: center rect + top/bottom/left/right bars approximate the round
-    // rect; corner squares are overdrawn-then-cut by the border pass.
-    fill_rect_px(x + r, y, w - 2 * r, h, fr, fg, fb, fa);
-    fill_rect_px(x, y + r, w, h - 2 * r, fr, fg, fb, fa);
-    // 1px border: four edges.
-    fill_rect_px(x + r, y, w - 2 * r, 1, br, bg, bb, ba);
-    fill_rect_px(x + r, y + h - 1, w - 2 * r, 1, br, bg, bb, ba);
-    fill_rect_px(x, y + r, 1, h - 2 * r, br, bg, bb, ba);
-    fill_rect_px(x + w - 1, y + r, 1, h - 2 * r, br, bg, bb, ba);
+    float cx = x + w * 0.5f, cy = y + h * 0.5f;
+    float hx = w * 0.5f - r, hy = h * 0.5f - r;
+    int x0 = (int)floorf(x - 1.0f), y0 = (int)floorf(y - 1.0f);
+    int x1 = (int)ceilf(x + w + 1.0f), y1 = (int)ceilf(y + h + 1.0f);
+    int cx0 = (int)floorf(g_clip_x0), cy0 = (int)floorf(g_clip_y0);
+    int cx1 = (int)ceilf(g_clip_x1), cy1 = (int)ceilf(g_clip_y1);
+    if (x0 < cx0) x0 = cx0;
+    if (y0 < cy0) y0 = cy0;
+    if (x1 > cx1) x1 = cx1;
+    if (y1 > cy1) y1 = cy1;
+    for (int yy = y0; yy < y1; yy++) {
+        float qy = fabsf((float)yy + 0.5f - cy) - hy;
+        for (int xx = x0; xx < x1; xx++) {
+            float qx = fabsf((float)xx + 0.5f - cx) - hx;
+            float d = (qx > 0.0f && qy > 0.0f)
+                ? sqrtf(qx * qx + qy * qy) - r
+                : fmaxf_(qx, qy) - r;
+            float cov_out = fclampf(0.5f - d, 0.0f, 1.0f);
+            if (cov_out <= 0.0f) continue;
+            if (fa > 0)
+                blend_px(xx, yy, fr, fg, fb, (unsigned char)((float)fa * cov_out + 0.5f));
+            if (ba > 0) {
+                float cov_in = fclampf(-0.5f - d, 0.0f, 1.0f);
+                float cov_bd = cov_out - cov_in;
+                if (cov_bd > 0.0f)
+                    blend_px(xx, yy, br, bg, bb, (unsigned char)((float)ba * cov_bd + 0.5f));
+            }
+        }
+    }
     g_canvas_px = saved_px; g_win_w = saved_w; g_win_h = saved_h;
 }
 
