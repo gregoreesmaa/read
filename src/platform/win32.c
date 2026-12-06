@@ -74,6 +74,10 @@
 #include <objidl.h>
 #include <gdiplus/gdiplus.h>
 #endif
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
+#include <wincodec.h>
 
 typedef struct {
     void (*on_scroll)(float delta_x, float delta_y, int hovered_block_id, int precise, double event_ms);
@@ -548,6 +552,51 @@ static unsigned long long g_shape_hits = 0, g_shape_misses = 0, g_atlas_flushes 
 // SetTextCharacterExtra (both restored to 0 after). Mono skips tracking,
 // same as layout. Zero-alloc: DC state + arithmetic only.
 static int heading_tracking_px(float font_size, int is_heading, int is_mono);
+// Calibrated ASCII advance widths for Space Grotesk Bold headings (in 1/1000 em),
+// mirrored from viewport.zig HEADING_FONT_WIDTHS[32..127] so GDI ClearType integer
+// rounding never spills long heading words into the inter-word gap.
+static const unsigned short kHeadingWidths[96] = {
+    254,  298, 514, 636, 606, 758, 591, 294,
+    398,  390, 540, 620, 294, 432, 298, 388,
+    648,  452, 594, 608, 636, 600, 618, 554,
+    600,  618, 298, 298, 620, 620, 620, 578,
+    1014, 634, 664, 644, 666, 554, 534, 662,
+    656,  264, 610, 626, 542, 882, 670, 676,
+    604,  676, 632, 606, 588, 672, 618, 898,
+    644,  624, 576, 358, 388, 358, 620, 620,
+    296,  578, 638, 586, 638, 577, 436, 638,
+    616,  266, 268, 564, 266, 854, 616, 612,
+    638,  638, 396, 524, 456, 616, 548, 784,
+    592,  616, 518, 466, 258, 466, 620, 910,
+};
+// Cumulative-rounded per-char advances for ASCII heading runs: applies the
+// exact HEADING_FONT_WIDTHS + -0.015em tracking + 0.22em word space from
+// viewport.zig so every heading word lands pixel-for-pixel in its layout slot.
+static int build_heading_dx(HDC dc, const WCHAR* wtmp, int wn, float font_size, int* dx_out) {
+    (void)dc;
+    if (wn <= 0 || wn > 768) return -1;
+    float track = font_size * -0.015f;
+    float scale = font_size * 0.001f;
+    float acc = 0.0f;
+    int prev_x = 0;
+    for (int i = 0; i < wn; i++) {
+        WCHAR ch = wtmp[i];
+        float adv;
+        if (ch == L' ') {
+            adv = font_size * 0.22f;
+        } else if (ch >= 32 && ch < 128) {
+            adv = (float)kHeadingWidths[ch - 32] * scale + track;
+        } else {
+            return -1;
+        }
+        if (adv < 1.0f) adv = 1.0f;
+        acc += adv;
+        int next_x = (int)floorf(acc + 0.5f);
+        if (dx_out) dx_out[i] = next_x - prev_x;
+        prev_x = next_x;
+    }
+    return prev_x;
+}
 static float measure_run_ex(HDC dc, const char* text, int len, float font_size,
                             int is_heading, int is_mono,
                             float* out_h, float* out_ascent) {
@@ -562,11 +611,15 @@ static float measure_run_ex(HDC dc, const char* text, int len, float font_size,
     if (out_ascent) *out_ascent = (float)tm.tmAscent;
     // Trailing-space inclusion (records count the layout advance): GDI
     // already includes trailing spaces in GetTextExtentPoint32W. Match the
-    // exact integer tracking SetTextCharacterExtra applies at draw time
-    // (0 for bidi runs, where non-zero extra disables Uniscribe reordering).
+    // exact per-char advances applied at draw time (0 extra for bidi runs,
+    // where non-zero extra disables Uniscribe reordering).
     int bidi = run_needs_bidi_face(text, len);
     if (is_mono && !bidi && wn == len && font_size > 0.0f) {
         return floorf((float)wn * font_size * 0.60f + 0.5f);
+    }
+    if (is_heading && !is_mono && !bidi && wn == len && font_size > 0.0f) {
+        int hw = build_heading_dx(dc, wtmp, wn, font_size, NULL);
+        if (hw >= 0) return (float)hw;
     }
     int extra = bidi ? 0 : heading_tracking_px(font_size, is_heading, is_mono);
     float w = (float)sz.cx;
@@ -841,12 +894,26 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
         int iy = (int)floorf(y + font_size * 0.85f + 0.5f);
         int prev_bk = SetBkMode(g_draw_dc, TRANSPARENT);
         COLORREF prev_c = SetTextColor(g_draw_dc, RGB(r, g, b));
-        // Heading tracking: layout assumes -0.015em (viewport.zig:455) but
-        // GDI draws zero tracking. Set the inter-char extra so drawn ink
-        // lands inside the layout slot; restored to 0 below. Skip for bidi
-        // runs because non-zero SetTextCharacterExtra disables Uniscribe
-        // complex-script/RTL reordering in ExtTextOutW. Zero-alloc.
-        int extra = bidi ? 0 : heading_tracking_px(font_size, is_heading, is_mono);
+        // For ASCII monospace runs, supply exact per-character advances matching
+        // viewport.zig's mono_advance (font_size * 0.60). For ASCII heading runs,
+        // supply cumulative-rounded -0.015em tracking via lpDx so fractional
+        // tracking works at all heading sizes without overflowing word gaps.
+        int run_dx[768];
+        const int* use_dx = NULL;
+        if (is_mono && !bidi && wn == len && font_size > 0.0f) {
+            float adv = font_size * 0.60f;
+            int prev_x = 0;
+            for (int i = 0; i < wn; i++) {
+                int next_x = (int)floorf((float)(i + 1) * adv + 0.5f);
+                run_dx[i] = next_x - prev_x;
+                prev_x = next_x;
+            }
+            use_dx = run_dx;
+        } else if (is_heading && !is_mono && !bidi && wn == len && font_size > 0.0f) {
+            if (build_heading_dx(g_draw_dc, wtmp, wn, font_size, run_dx) >= 0)
+                use_dx = run_dx;
+        }
+        int extra = (bidi || use_dx) ? 0 : heading_tracking_px(font_size, is_heading, is_mono);
         int prev_extra = SetTextCharacterExtra(g_draw_dc, extra);
         int ix = (int)floorf(x + 0.5f);
         int iy0 = iy - pascent;
@@ -859,21 +926,6 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
         if ((int)ceilf(y + rh) > clip_bot) clip_bot = (int)ceilf(y + rh);
         RECT clip = { (int)floorf(x) - 1, clip_top, (int)ceilf(x + rw) + 2, clip_bot };
         UINT eto_flags = ETO_CLIPPED | (bidi ? ETO_RTLREADING : 0);
-        // For ASCII monospace runs, supply exact per-character advances matching
-        // viewport.zig's mono_advance (font_size * 0.60) so long syntax-highlighted
-        // tokens never drift from the next token's x position.
-        int mono_dx[768];
-        const int* use_dx = NULL;
-        if (is_mono && !bidi && wn == len && font_size > 0.0f) {
-            float adv = font_size * 0.60f;
-            int prev_x = 0;
-            for (int i = 0; i < wn; i++) {
-                int next_x = (int)floorf((float)(i + 1) * adv + 0.5f);
-                mono_dx[i] = next_x - prev_x;
-                prev_x = next_x;
-            }
-            use_dx = mono_dx;
-        }
 #ifdef TEST_HOOKS
         if (q_bilevel) {
             // Bi-level text ignores alpha blends: draw solid only when
@@ -1582,9 +1634,15 @@ static int resolve_image_path(const char* url, int url_len, char* out, int cap) 
     }
     return 0;
 }
+#define MAX_ANIM_FRAMES 64
 typedef struct {
     char url[512];
-    HBITMAP bmp;       // decoded frame 0 (top-down 32bpp DIB section)
+    HBITMAP bmp;       // active frame (top-down 32bpp premultiplied BGRA DIB)
+    HBITMAP* frames;   // NULL for static; frame_count HBITMAPs for animated
+    unsigned short* delays_ms;
+    int frame_count;
+    int cur_frame;
+    ULONGLONG next_frame_ms;
     int bw, bh;
     float natural_w, natural_h;
     int loading, failed;
@@ -1595,6 +1653,9 @@ typedef struct {
 static CachedImageRecord g_image_cache[MAX_IMAGE_CACHE];
 static int g_image_cache_count = 0;
 static int g_images_armed = 0;
+#define WM_ANIM_TICK (WM_APP + 3)
+static UINT_PTR g_anim_timer = 0;
+static void anim_timer_ensure(void);
 #ifdef TEST_HOOKS
 static unsigned long g_test_image_draws = 0;
 #endif
@@ -1610,14 +1671,455 @@ static void gdip_ensure(void) {
     GdiplusStartup(&g_gdip_token, &in, NULL);
 }
 #endif
-// Decode synchronously into the record (frame 0 still). Returns 1 on success.
+
+// ---------------------------------------------------------------------------
+// WIC (ole32.dll) + Direct2D SVG (d2d1.dll + shlwapi.dll) runtime loaders.
+// Zero new link-time dependencies: all DLLs loaded on first image decode.
+// ---------------------------------------------------------------------------
+static const GUID kClsidWicFactory = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+static const GUID kIidWicFactory   = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
+static const GUID kWicFmtPBGRA     = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x10 } };
+static const GUID kIidD2dFactory   = { 0x06152247, 0x6f50, 0x465a, { 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
+static const GUID kIidD2dDC5       = { 0x7836d248, 0x68cc, 0x4df6, { 0xb9, 0xe8, 0xde, 0x99, 0x1b, 0xf6, 0x2e, 0xb7 } };
+
+typedef HRESULT (WINAPI *PfnCoInitializeEx)(void*, DWORD);
+typedef HRESULT (WINAPI *PfnCoCreateInstance)(const GUID*, void*, DWORD, const GUID*, void**);
+typedef HRESULT (WINAPI *PfnPropVariantClear)(PROPVARIANT*);
+typedef HRESULT (WINAPI *PfnD2D1CreateFactory)(DWORD, const GUID*, const void*, void**);
+typedef HRESULT (WINAPI *PfnSHCreateStreamOnFileEx)(LPCWSTR, DWORD, DWORD, BOOL, void*, IStream**);
+
+static IWICImagingFactory* g_wic_factory = NULL;
+static PfnPropVariantClear g_prop_clear = NULL;
+static int g_wic_init_tried = 0;
+
+static IWICImagingFactory* wic_ensure(void) {
+    if (g_wic_factory || g_wic_init_tried) return g_wic_factory;
+    g_wic_init_tried = 1;
+    HMODULE ole = LoadLibraryW(L"ole32.dll");
+    if (!ole) return NULL;
+    PfnCoInitializeEx pInit = (PfnCoInitializeEx)(void*)GetProcAddress(ole, "CoInitializeEx");
+    PfnCoCreateInstance pCreate = (PfnCoCreateInstance)(void*)GetProcAddress(ole, "CoCreateInstance");
+    g_prop_clear = (PfnPropVariantClear)(void*)GetProcAddress(ole, "PropVariantClear");
+    if (!pInit || !pCreate) return NULL;
+    pInit(NULL, 0x2); // COINIT_APARTMENTTHREADED (RPC_E_CHANGED_MODE is fine)
+    IWICImagingFactory* fac = NULL;
+    if (SUCCEEDED(pCreate(&kClsidWicFactory, NULL, 0x1 /*CLSCTX_INPROC_SERVER*/, &kIidWicFactory, (void**)&fac)))
+        g_wic_factory = fac;
+    return g_wic_factory;
+}
+
+static HBITMAP create_dib_from_pbgra(int w, int h, const unsigned char* pbgra) {
+    if (w < 1 || h < 1 || w > 4096 || h > 4096) return NULL;
+    HDC sdc = GetDC(NULL);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = (LONG)w;
+    bi.bmiHeader.biHeight = -((LONG)h);
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = NULL;
+    HBITMAP dib = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    ReleaseDC(NULL, sdc);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        return NULL;
+    }
+    if (pbgra) memcpy(bits, pbgra, (size_t)w * (size_t)h * 4);
+    return dib;
+}
+
+static int wic_meta_u32(IWICMetadataQueryReader* mr, const WCHAR* query, int def_val) {
+    if (!mr) return def_val;
+    PROPVARIANT pv;
+    memset(&pv, 0, sizeof(pv));
+    if (FAILED(IWICMetadataQueryReader_GetMetadataByName(mr, query, &pv))) return def_val;
+    int val = def_val;
+    if (pv.vt == VT_UI1) val = (int)pv.bVal;
+    else if (pv.vt == VT_UI2) val = (int)pv.uiVal;
+    else if (pv.vt == VT_UI4) val = (int)pv.ulVal;
+    else if (pv.vt == VT_I2) val = (int)pv.iVal;
+    else if (pv.vt == VT_I4) val = (int)pv.lVal;
+    if (g_prop_clear) g_prop_clear(&pv);
+    return val;
+}
+
+static int decode_wic_into(CachedImageRecord* rec, const WCHAR* wpath) {
+    IWICImagingFactory* fac = wic_ensure();
+    if (!fac) return 0;
+    IWICBitmapDecoder* dec = NULL;
+    if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(
+            fac, wpath, NULL, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) || !dec)
+        return 0;
+    UINT nframes = 0;
+    if (FAILED(IWICBitmapDecoder_GetFrameCount(dec, &nframes)) || nframes == 0) {
+        IWICBitmapDecoder_Release(dec);
+        return 0;
+    }
+    if (nframes == 1) {
+        IWICBitmapFrameDecode* frame = NULL;
+        IWICFormatConverter* conv = NULL;
+        int ok = 0;
+        if (SUCCEEDED(IWICBitmapDecoder_GetFrame(dec, 0, &frame)) && frame) {
+            if (SUCCEEDED(IWICImagingFactory_CreateFormatConverter(fac, &conv)) && conv) {
+                if (SUCCEEDED(IWICFormatConverter_Initialize(conv, (IWICBitmapSource*)frame,
+                        &kWicFmtPBGRA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) {
+                    UINT iw = 0, ih = 0;
+                    if (SUCCEEDED(IWICFormatConverter_GetSize(conv, &iw, &ih)) &&
+                        iw >= 1 && ih >= 1 && iw <= 4096 && ih <= 4096) {
+                        HDC sdc = GetDC(NULL);
+                        BITMAPINFO bi;
+                        memset(&bi, 0, sizeof(bi));
+                        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+                        bi.bmiHeader.biWidth = (LONG)iw;
+                        bi.bmiHeader.biHeight = -((LONG)ih);
+                        bi.bmiHeader.biPlanes = 1;
+                        bi.bmiHeader.biBitCount = 32;
+                        bi.bmiHeader.biCompression = BI_RGB;
+                        void* bits = NULL;
+                        HBITMAP dib = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+                        ReleaseDC(NULL, sdc);
+                        if (dib && bits) {
+                            if (SUCCEEDED(IWICFormatConverter_CopyPixels(conv, NULL, iw * 4, iw * ih * 4, (BYTE*)bits))) {
+                                rec->bmp = dib;
+                                rec->bw = (int)iw; rec->bh = (int)ih;
+                                rec->natural_w = (float)iw; rec->natural_h = (float)ih;
+                                rec->frame_count = 1;
+                                ok = 1;
+                            } else {
+                                DeleteObject(dib);
+                            }
+                        } else if (dib) {
+                            DeleteObject(dib);
+                        }
+                    }
+                }
+                IWICFormatConverter_Release(conv);
+            }
+            IWICBitmapFrameDecode_Release(frame);
+        }
+        IWICBitmapDecoder_Release(dec);
+        return ok;
+    }
+
+    // Multi-frame raster (animated GIF): composite onto a canvas respecting
+    // per-frame offsets, delays, and disposal methods.
+    if (nframes > MAX_ANIM_FRAMES) nframes = MAX_ANIM_FRAMES;
+    int cw = 0, ch = 0;
+    {
+        IWICMetadataQueryReader* cmr = NULL;
+        if (SUCCEEDED(IWICBitmapDecoder_GetMetadataQueryReader(dec, &cmr)) && cmr) {
+            cw = wic_meta_u32(cmr, L"/logscrdesc/Width", 0);
+            ch = wic_meta_u32(cmr, L"/logscrdesc/Height", 0);
+            IWICMetadataQueryReader_Release(cmr);
+        }
+    }
+    if (cw < 1 || ch < 1 || cw > 4096 || ch > 4096) {
+        IWICBitmapFrameDecode* f0 = NULL;
+        if (SUCCEEDED(IWICBitmapDecoder_GetFrame(dec, 0, &f0)) && f0) {
+            UINT w0 = 0, h0 = 0;
+            IWICBitmapFrameDecode_GetSize(f0, &w0, &h0);
+            cw = (int)w0; ch = (int)h0;
+            IWICBitmapFrameDecode_Release(f0);
+        }
+    }
+    if (cw < 1 || ch < 1 || cw > 4096 || ch > 4096) {
+        IWICBitmapDecoder_Release(dec);
+        return 0;
+    }
+    size_t canvas_bytes = (size_t)cw * (size_t)ch * 4;
+    unsigned char* canvas = (unsigned char*)calloc(1, canvas_bytes);
+    unsigned char* prev_canvas = (unsigned char*)malloc(canvas_bytes);
+    HBITMAP* frames = (HBITMAP*)calloc(nframes, sizeof(HBITMAP));
+    unsigned short* delays = (unsigned short*)calloc(nframes, sizeof(unsigned short));
+    if (!canvas || !prev_canvas || !frames || !delays) {
+        free(canvas); free(prev_canvas); free(frames); free(delays);
+        IWICBitmapDecoder_Release(dec);
+        return 0;
+    }
+    int out_count = 0;
+    for (UINT f = 0; f < nframes; f++) {
+        IWICBitmapFrameDecode* frame = NULL;
+        if (FAILED(IWICBitmapDecoder_GetFrame(dec, f, &frame)) || !frame) continue;
+        int left = 0, top = 0, delay_cs = 10, disposal = 0;
+        IWICMetadataQueryReader* fmr = NULL;
+        if (SUCCEEDED(IWICBitmapFrameDecode_GetMetadataQueryReader(frame, &fmr)) && fmr) {
+            left = wic_meta_u32(fmr, L"/imgdesc/Left", 0);
+            top = wic_meta_u32(fmr, L"/imgdesc/Top", 0);
+            delay_cs = wic_meta_u32(fmr, L"/grctlext/Delay", 10);
+            disposal = wic_meta_u32(fmr, L"/grctlext/Disposal", 0);
+            IWICMetadataQueryReader_Release(fmr);
+        }
+        int delay_ms = delay_cs * 10;
+        if (delay_ms < 20) delay_ms = 100;
+        if (delay_ms > 60000) delay_ms = 60000;
+
+        IWICFormatConverter* conv = NULL;
+        if (SUCCEEDED(IWICImagingFactory_CreateFormatConverter(fac, &conv)) && conv) {
+            if (SUCCEEDED(IWICFormatConverter_Initialize(conv, (IWICBitmapSource*)frame,
+                    &kWicFmtPBGRA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) {
+                UINT fw = 0, fh = 0;
+                if (SUCCEEDED(IWICFormatConverter_GetSize(conv, &fw, &fh)) &&
+                    fw >= 1 && fh >= 1 && fw <= 4096 && fh <= 4096) {
+                    unsigned char* fbuf = (unsigned char*)malloc((size_t)fw * (size_t)fh * 4);
+                    if (fbuf && SUCCEEDED(IWICFormatConverter_CopyPixels(conv, NULL, fw * 4, fw * fh * 4, fbuf))) {
+                        if (disposal == 3) memcpy(prev_canvas, canvas, canvas_bytes);
+                        for (UINT y = 0; y < fh; y++) {
+                            int dy = top + (int)y;
+                            if (dy < 0 || dy >= ch) continue;
+                            const unsigned char* srow = fbuf + (size_t)y * fw * 4;
+                            unsigned char* drow = canvas + (size_t)dy * cw * 4;
+                            for (UINT x = 0; x < fw; x++) {
+                                int dx = left + (int)x;
+                                if (dx < 0 || dx >= cw) continue;
+                                const unsigned char* s = srow + (size_t)x * 4;
+                                unsigned char* d = drow + (size_t)dx * 4;
+                                unsigned sa = s[3];
+                                if (sa == 255) {
+                                    d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
+                                } else if (sa > 0) {
+                                    unsigned inv = 255 - sa;
+                                    d[0] = (unsigned char)(s[0] + (d[0] * inv + 127) / 255);
+                                    d[1] = (unsigned char)(s[1] + (d[1] * inv + 127) / 255);
+                                    d[2] = (unsigned char)(s[2] + (d[2] * inv + 127) / 255);
+                                    d[3] = (unsigned char)(sa + (d[3] * inv + 127) / 255);
+                                }
+                            }
+                        }
+                        HBITMAP dib = create_dib_from_pbgra(cw, ch, canvas);
+                        if (dib) {
+                            frames[out_count] = dib;
+                            delays[out_count] = (unsigned short)delay_ms;
+                            out_count++;
+                        }
+                        if (disposal == 2) {
+                            for (UINT y = 0; y < fh; y++) {
+                                int dy = top + (int)y;
+                                if (dy < 0 || dy >= ch) continue;
+                                int x0 = left < 0 ? 0 : left;
+                                int x1 = left + (int)fw; if (x1 > cw) x1 = cw;
+                                if (x1 > x0) memset(canvas + ((size_t)dy * cw + x0) * 4, 0, (size_t)(x1 - x0) * 4);
+                            }
+                        } else if (disposal == 3) {
+                            memcpy(canvas, prev_canvas, canvas_bytes);
+                        }
+                    }
+                    free(fbuf);
+                }
+            }
+            IWICFormatConverter_Release(conv);
+        }
+        IWICBitmapFrameDecode_Release(frame);
+    }
+    free(canvas);
+    free(prev_canvas);
+    IWICBitmapDecoder_Release(dec);
+    if (out_count <= 0) {
+        free(frames); free(delays);
+        return 0;
+    }
+    rec->bmp = frames[0];
+    rec->bw = cw; rec->bh = ch;
+    rec->natural_w = (float)cw; rec->natural_h = (float)ch;
+    rec->frame_count = out_count;
+    rec->cur_frame = 0;
+    if (out_count > 1) {
+        rec->frames = frames;
+        rec->delays_ms = delays;
+        rec->next_frame_ms = GetTickCount64() + delays[0];
+        anim_timer_ensure();
+    } else {
+        free(frames); free(delays);
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// SVG decode via Direct2D ID2D1DeviceContext5 (d2d1.dll + shlwapi.dll).
+// ---------------------------------------------------------------------------
+static int path_is_svg(const char* path) {
+    if (!path) return 0;
+    size_t n = strlen(path);
+    return n >= 4 && _stricmp(path + n - 4, ".svg") == 0;
+}
+static float parse_svg_attr_float(const char* tag, const char* attr) {
+    size_t al = strlen(attr);
+    const char* p = tag;
+    while ((p = strstr(p, attr)) != NULL) {
+        if (p > tag && (p[-1] > ' ' && p[-1] != '<')) { p += al; continue; }
+        p += al;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '=') continue;
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '"' || *p == '\'') p++;
+        char* end = NULL;
+        float v = strtof(p, &end);
+        if (end && end > p && *end != '%' && v > 0.0f) return v;
+    }
+    return 0.0f;
+}
+static void parse_svg_dims(const char* path, int* out_w, int* out_h) {
+    int iw = 600, ih = 400;
+    FILE* f = fopen(path, "rb");
+    if (f) {
+        char buf[4096];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        const char* svg = strstr(buf, "<svg");
+        if (svg) {
+            const char* gt = strchr(svg, '>');
+            char tag[2048];
+            size_t tl = gt ? (size_t)(gt - svg) : strlen(svg);
+            if (tl >= sizeof(tag)) tl = sizeof(tag) - 1;
+            memcpy(tag, svg, tl); tag[tl] = '\0';
+            float w = parse_svg_attr_float(tag, "width");
+            float h = parse_svg_attr_float(tag, "height");
+            if (w <= 0.0f || h <= 0.0f) {
+                const char* vb = strstr(tag, "viewBox");
+                if (vb) {
+                    const char* eq = strchr(vb, '=');
+                    if (eq) {
+                        eq++;
+                        while (*eq == ' ' || *eq == '"' || *eq == '\'') eq++;
+                        float vx = 0, vy = 0, vw = 0, vh = 0;
+                        if (sscanf(eq, "%f%*[, \t]%f%*[, \t]%f%*[, \t]%f", &vx, &vy, &vw, &vh) == 4 &&
+                            vw > 0.0f && vh > 0.0f) {
+                            if (w <= 0.0f) w = vw;
+                            if (h <= 0.0f) h = vh;
+                        }
+                    }
+                }
+            }
+            if (w >= 1.0f && h >= 1.0f) {
+                iw = (int)(w + 0.5f);
+                ih = (int)(h + 0.5f);
+            }
+        }
+    }
+    if (iw < 1) iw = 1; if (iw > 4096) iw = 4096;
+    if (ih < 1) ih = 1; if (ih > 4096) ih = 4096;
+    *out_w = iw; *out_h = ih;
+}
+
+typedef struct { float width, height; } D2dSizeF;
+typedef struct { float r, g, b, a; } D2dColorF;
+typedef struct {
+    DWORD type;
+    DWORD dxgi_format;
+    DWORD alpha_mode;
+    float dpiX, dpiY;
+    DWORD usage;
+    DWORD minLevel;
+} D2dRtProps;
+
+static void* g_d2d_factory = NULL;
+static PfnSHCreateStreamOnFileEx g_sh_stream = NULL;
+static int g_d2d_init_tried = 0;
+
+static void* d2d_ensure(void) {
+    if (g_d2d_factory || g_d2d_init_tried) return g_d2d_factory;
+    g_d2d_init_tried = 1;
+    HMODULE d2d = LoadLibraryW(L"d2d1.dll");
+    HMODULE shl = LoadLibraryW(L"shlwapi.dll");
+    if (!d2d || !shl) return NULL;
+    PfnD2D1CreateFactory pD2d = (PfnD2D1CreateFactory)(void*)GetProcAddress(d2d, "D2D1CreateFactory");
+    g_sh_stream = (PfnSHCreateStreamOnFileEx)(void*)GetProcAddress(shl, "SHCreateStreamOnFileEx");
+    if (!pD2d || !g_sh_stream) return NULL;
+    void* fac = NULL;
+    if (SUCCEEDED(pD2d(0 /*SINGLE_THREADED*/, &kIidD2dFactory, NULL, &fac)))
+        g_d2d_factory = fac;
+    return g_d2d_factory;
+}
+
+static int decode_svg_into(CachedImageRecord* rec, const char* path, const WCHAR* wpath) {
+    IWICImagingFactory* wic = wic_ensure();
+    void* d2d = d2d_ensure();
+    if (!wic || !d2d || !g_sh_stream) return 0;
+    int iw = 600, ih = 400;
+    parse_svg_dims(path, &iw, &ih);
+    IWICBitmap* wbmp = NULL;
+    if (FAILED(IWICImagingFactory_CreateBitmap(wic, (UINT)iw, (UINT)ih, &kWicFmtPBGRA,
+            WICBitmapCacheOnLoad, &wbmp)) || !wbmp)
+        return 0;
+    D2dRtProps props = { 0, 87 /*B8G8R8A8_UNORM*/, 1 /*PREMULTIPLIED*/, 96.0f, 96.0f, 0, 0 };
+    void* rt = NULL;
+    typedef HRESULT (WINAPI *PfnCreateWicRT)(void*, IWICBitmap*, const D2dRtProps*, void**);
+    typedef HRESULT (WINAPI *PfnQI)(void*, const GUID*, void**);
+    typedef ULONG   (WINAPI *PfnRel)(void*);
+    typedef void    (WINAPI *PfnClear)(void*, const D2dColorF*);
+    typedef void    (WINAPI *PfnBegin)(void*);
+    typedef HRESULT (WINAPI *PfnEnd)(void*, UINT64*, UINT64*);
+    typedef HRESULT (WINAPI *PfnCreateSvg)(void*, IStream*, D2dSizeF, void**);
+    typedef void    (WINAPI *PfnDrawSvg)(void*, void*);
+
+    void** d2d_vt = *(void***)d2d;
+    int ok = 0;
+    if (SUCCEEDED(((PfnCreateWicRT)d2d_vt[13])(d2d, wbmp, &props, &rt)) && rt) {
+        void** rt_vt = *(void***)rt;
+        void* dc5 = NULL;
+        if (SUCCEEDED(((PfnQI)rt_vt[0])(rt, &kIidD2dDC5, &dc5)) && dc5) {
+            void** dc5_vt = *(void***)dc5;
+            IStream* stream = NULL;
+            if (SUCCEEDED(g_sh_stream(wpath, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, NULL, &stream)) && stream) {
+                void* svg_doc = NULL;
+                D2dSizeF vp = { (float)iw, (float)ih };
+                if (SUCCEEDED(((PfnCreateSvg)dc5_vt[115])(dc5, stream, vp, &svg_doc)) && svg_doc) {
+                    D2dColorF clear_col = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    ((PfnBegin)rt_vt[48])(rt);
+                    ((PfnClear)rt_vt[47])(rt, &clear_col);
+                    ((PfnDrawSvg)dc5_vt[116])(dc5, svg_doc);
+                    if (SUCCEEDED(((PfnEnd)rt_vt[49])(rt, NULL, NULL))) {
+                        HDC sdc = GetDC(NULL);
+                        BITMAPINFO bi;
+                        memset(&bi, 0, sizeof(bi));
+                        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+                        bi.bmiHeader.biWidth = (LONG)iw;
+                        bi.bmiHeader.biHeight = -((LONG)ih);
+                        bi.bmiHeader.biPlanes = 1;
+                        bi.bmiHeader.biBitCount = 32;
+                        bi.bmiHeader.biCompression = BI_RGB;
+                        void* bits = NULL;
+                        HBITMAP dib = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+                        ReleaseDC(NULL, sdc);
+                        if (dib && bits) {
+                            if (SUCCEEDED(IWICBitmap_CopyPixels(wbmp, NULL, (UINT)iw * 4, (UINT)iw * (UINT)ih * 4, (BYTE*)bits))) {
+                                rec->bmp = dib;
+                                rec->bw = iw; rec->bh = ih;
+                                rec->natural_w = (float)iw; rec->natural_h = (float)ih;
+                                rec->frame_count = 1;
+                                ok = 1;
+                            } else {
+                                DeleteObject(dib);
+                            }
+                        } else if (dib) {
+                            DeleteObject(dib);
+                        }
+                    }
+                    ((PfnRel)(*(void***)svg_doc)[2])(svg_doc);
+                }
+                ((PfnRel)(*(void***)stream)[2])(stream);
+            }
+            ((PfnRel)dc5_vt[2])(dc5);
+        }
+        ((PfnRel)rt_vt[2])(rt);
+    }
+    IWICBitmap_Release(wbmp);
+    return ok;
+}
+
+// Decode synchronously into the record (WIC primary + D2D SVG + GDI+ fallback).
 static int decode_image_into(CachedImageRecord* rec, const char* path) {
-#ifdef READ_GDIP
-    gdip_ensure();
     WCHAR w[2048];
     int wn = utf8_path_to_wide(path, (int)strlen(path), w, 2047);
     if (wn <= 0) return 0;
     w[wn] = 0;
+    if (path_is_svg(path)) return decode_svg_into(rec, path, w);
+    if (decode_wic_into(rec, w)) return 1;
+#ifdef READ_GDIP
+    gdip_ensure();
     void* img = NULL; // GpImage*
     if (GdipLoadImageFromFile(w, (void**)&img) != 0 || !img) return 0;
     unsigned int iw = 0, ih = 0;
@@ -1641,8 +2143,6 @@ static int decode_image_into(CachedImageRecord* rec, const char* path) {
         GdipDisposeImage(img);
         return 0;
     }
-    // White background (JPEG has no alpha; GDI+ premultiplies onto black
-    // otherwise, darkening opaque photos).
     memset(bits, 0xFF, (size_t)iw * ih * 4);
     HDC mdc = CreateCompatibleDC(sdc);
     HGDIOBJ old = SelectObject(mdc, dib);
@@ -1650,11 +2150,6 @@ static int decode_image_into(CachedImageRecord* rec, const char* path) {
     int ok = 0;
     if (GdipCreateFromHDC(mdc, &gr) == 0 && gr) {
         if (GdipDrawImageRectI(gr, img, 0, 0, (int)iw, (int)ih) == 0) ok = 1;
-        // bits was pre-filled opaque white (0xFF) so the composited DIB is
-        // fully opaque; stamp alpha = 255 on every pixel because GDI+ onto
-        // an HDC can leave p[3] == 0, which makes AlphaBlend(AC_SRC_ALPHA)
-        // draw 100% transparent. Also never un-premultiply: AC_SRC_ALPHA
-        // requires premultiplied BGRA (which opaque alpha=255 satisfies).
         unsigned char* px = (unsigned char*)bits;
         size_t np = (size_t)iw * ih;
         for (size_t i = 0; i < np; i++) px[i * 4 + 3] = 255;
@@ -1668,11 +2163,38 @@ static int decode_image_into(CachedImageRecord* rec, const char* path) {
     rec->bmp = dib;
     rec->bw = (int)iw; rec->bh = (int)ih;
     rec->natural_w = (float)iw; rec->natural_h = (float)ih;
+    rec->frame_count = 1;
     return 1;
 #else
-    (void)rec; (void)path;
     return 0;
 #endif
+}
+static void anim_timer_ensure(void) {
+    if (g_hwnd && !g_anim_timer) {
+        g_anim_timer = SetTimer(g_hwnd, WM_ANIM_TICK, 30, NULL);
+    }
+}
+static void anim_timer_fire(void) {
+    ULONGLONG now = GetTickCount64();
+    int any_anim = 0;
+    for (int i = 0; i < g_image_cache_count; i++) {
+        CachedImageRecord* rec = &g_image_cache[i];
+        if (rec->frame_count <= 1 || !rec->frames || !rec->delays_ms) continue;
+        any_anim = 1;
+        if (now < rec->next_frame_ms) continue;
+        rec->cur_frame = (rec->cur_frame + 1) % rec->frame_count;
+        rec->bmp = rec->frames[rec->cur_frame];
+        rec->next_frame_ms = now + rec->delays_ms[rec->cur_frame];
+        if (rec->has_rect && g_hwnd) {
+            float vy = rec->last_doc_y - g_scroll_y;
+            if (vy + rec->last_h >= 0.0f && vy <= (float)g_view_h_i)
+                invalidate_box(rec->last_doc_x, vy, rec->last_w, rec->last_h);
+        }
+    }
+    if (!any_anim && g_anim_timer && g_hwnd) {
+        KillTimer(g_hwnd, WM_ANIM_TICK);
+        g_anim_timer = 0;
+    }
 }
 static CachedImageRecord* get_or_load_image_record(const char* url, int url_len) {
     if (!url || url_len <= 0 || url_len >= 512) return NULL;
@@ -1778,6 +2300,7 @@ void platform_draw_image(const char* url, int url_len, float x, float y, float w
         draw_placeholder_alt(alt, alt_len, x, y, w, h);
         return;
     }
+    if (rec->frame_count > 1) anim_timer_ensure();
     HDC mdc = CreateCompatibleDC(g_draw_dc);
     HGDIOBJ old = SelectObject(mdc, rec->bmp);
     BLENDFUNCTION bf;
@@ -2743,6 +3266,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == WM_READ_TICK) { smooth_timer_fire(); return 0; }
         if (wp == WM_WATCH_TICK) { watch_timer_fire(); return 0; }
+        if (wp == WM_ANIM_TICK) { anim_timer_fire(); return 0; }
         break;
     case WM_MOUSEMOVE: {
         float mx = (float)GET_X_LPARAM(lp), my = (float)GET_Y_LPARAM(lp);
@@ -2904,6 +3428,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         if (g_watch_timer) { KillTimer(hwnd, WM_WATCH_TICK); g_watch_timer = 0; }
         if (g_smooth_timer) { KillTimer(hwnd, WM_READ_TICK); g_smooth_timer = 0; }
+        if (g_anim_timer) { KillTimer(hwnd, WM_ANIM_TICK); g_anim_timer = 0; }
         for (int i = 0; i < FONT_CACHE_SLOTS; i++) {
             if (g_font_cache[i].font) { DeleteObject(g_font_cache[i].font); g_font_cache[i].font = NULL; }
         }
@@ -3031,7 +3556,10 @@ void platform_test_image_primed(unsigned long* total_frames, unsigned long* prim
     unsigned long t = 0, p = 0;
     for (int i = 0; i < g_image_cache_count; i++) {
         if (g_image_cache[i].failed) continue;
-        if (g_image_cache[i].bmp) { t += 1; p += 1; }
+        if (g_image_cache[i].bmp) {
+            unsigned long nf = g_image_cache[i].frame_count > 0 ? (unsigned long)g_image_cache[i].frame_count : 1;
+            t += nf; p += nf;
+        }
     }
     if (total_frames) *total_frames = t;
     if (primed_frames) *primed_frames = p;

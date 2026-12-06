@@ -336,6 +336,7 @@ fn drainMetricsBatch() bool {
 /// Cold path: at most one metrics walk; zero allocations. No animation —
 /// snapScroll lands it synchronously and clamps to the fresh max.
 fn onImagesChanged(delta_above: f32) callconv(.c) void {
+    imageSizeCacheReset();
     g_metrics_batch.noteArrival(delta_above);
     if (drainMetricsBatch()) bridge.platform_request_redraw();
 }
@@ -3409,6 +3410,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     getTimestampMs() - t0,
                 });
             }
+            imageSizeCacheReset();
             updateDocumentMetrics();
         }
         // Drag-back residue test (read-test binary only): incremental repaint
