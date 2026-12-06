@@ -24,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dlfcn.h>
 #include <spawn.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -693,6 +694,41 @@ static float glyph_step(uint32_t cp, GlyphEntry* e, float font_size, float scale
     return adv;
 }
 
+static int is_rtl_cp(uint32_t cp) {
+    return (cp >= 0x0590u && cp <= 0x05FFu) ||
+           (cp >= 0x0600u && cp <= 0x08FFu) ||
+           (cp >= 0xFB1Du && cp <= 0xFDFDu) ||
+           (cp >= 0xFE70u && cp <= 0xFEFCu);
+}
+
+// Horizontal fit factor (<= 1.0) so RTL fallback faces never overflow the
+// word slot allocated by viewport.zig:measureTextEx and collapse word spaces.
+static float rtl_fit_scale(const char* text, int len, float raw_w, float font_size,
+                           int is_bold, int is_italic, int is_mono, int is_heading) {
+    if (raw_w <= 0.0f || font_size <= 0.0f) return 1.0f;
+    float budget;
+    if (is_mono) {
+        budget = (float)len * font_size * 0.60f;
+    } else {
+        float non_ascii = is_heading ? 0.239f : (is_italic && !is_bold ? 0.212f : 0.232f);
+        float space_em  = is_heading ? 0.220f : non_ascii;
+        float sum = 0.0f;
+        for (int i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)text[i];
+            if (c >= 0x80) sum += non_ascii;
+            else if (c == ' ') sum += space_em;
+            else if (c == '.' || c == ',' || c == ':' || c == ';' || c == '!' || c == '\'') sum += 0.268f;
+            else sum += 0.500f;
+        }
+        budget = sum * font_size;
+    }
+    if (budget > 0.0f && raw_w > budget) {
+        float sx = budget / raw_w;
+        return sx < 0.55f ? 0.55f : sx;
+    }
+    return 1.0f;
+}
+
 // Advance-walk measurement of a run (px at font_size). Heading tracking
 // -0.015em mirrors heading_kern_pts in macos.m / viewport.zig.
 static float run_advance(const char* text, int len, float font_size,
@@ -703,15 +739,17 @@ static float run_advance(const char* text, int len, float font_size,
     float scale = font_size / (float)px;
     int style = style_bits(is_bold, is_italic, is_mono, is_heading);
     float total = 0.0f;
-    int idx = 0;
+    int idx = 0, is_rtl = 0;
     while (idx < len) {
         uint32_t cp = utf8_next(text, len, &idx);
         // Zero-width space / soft hyphen: shaping parity with the measure
         // side in viewport.zig (no advance contribution).
         if (cp == 0x200B || cp == 0x00AD) continue;
+        if (is_rtl_cp(cp)) is_rtl = 1;
         GlyphEntry* e = glyph_ensure(cp, style, px, is_mono);
         total += glyph_step(cp, e, font_size, scale, is_heading);
     }
+    if (is_rtl) total *= rtl_fit_scale(text, len, total, font_size, is_bold, is_italic, is_mono, is_heading);
     return total;
 }
 
@@ -895,6 +933,36 @@ static void blit_glyph(int dx, int dy, GlyphEntry* e,
     }
 }
 
+// Horizontally condensed coverage blit for RTL slot-fit (sx < 1.0).
+static void blit_glyph_sx(int dx, int dy, GlyphEntry* e, float sx,
+                          unsigned char r, unsigned char gg, unsigned char b, unsigned char a) {
+    if (!e || e->aw == 0 || !g_atlas_px) return;
+    if (sx >= 0.999f) { blit_glyph(dx, dy, e, r, gg, b, a); return; }
+    int sw = (int)floorf((float)e->aw * sx + 0.5f);
+    if (sw < 1) sw = 1;
+    for (int row = 0; row < e->ah; row++) {
+        int y = dy + row;
+        if (y < g_clip_y0 || y >= g_clip_y1) continue;
+        const unsigned char* srow = g_atlas_px + ((size_t)e->ay + row) * ATLAS_PX + e->ax;
+        for (int col = 0; col < sw; col++) {
+            int x = dx + col;
+            if (x < g_clip_x0 || x >= g_clip_x1) continue;
+            float fx = ((float)col + 0.5f) / sx - 0.5f;
+            int i0 = (int)floorf(fx);
+            float t = fx - (float)i0;
+            int i1 = i0 + 1;
+            if (i0 < 0) i0 = 0;
+            if (i0 >= e->aw) i0 = e->aw - 1;
+            if (i1 < 0) i1 = 0;
+            if (i1 >= e->aw) i1 = e->aw - 1;
+            unsigned cov = (unsigned)((float)srow[i0] * (1.0f - t) + (float)srow[i1] * t + 0.5f);
+            if (!cov) continue;
+            unsigned eff = cov * a / 255;
+            blend_px(x, y, r, gg, b, (unsigned char)eff);
+        }
+    }
+}
+
 // Draw a text run at view coords (x, baseline-ish y: same convention as
 // macos: y is the run top, ink starts at y + size*0.85 - ascent).
 static void draw_run_pixels(const char* text, int len, float x, float y, float font_size,
@@ -915,14 +983,12 @@ static void draw_run_pixels(const char* text, int len, float x, float y, float f
     uint32_t raw_cps[1024], cps[1024];
     int idx = 0;
     while (idx < len) {
+        int chunk_start = idx;
         int n = 0, is_rtl = 0, has_ar = 0;
         while (idx < len && n < 1024) {
             uint32_t cp = utf8_next(text, len, &idx);
             if (cp == 0x200B || cp == 0x00AD) continue;
-            if ((cp >= 0x0590u && cp <= 0x05FFu) ||
-                (cp >= 0x0600u && cp <= 0x06FFu) ||
-                (cp >= 0xFB1Du && cp <= 0xFEFCu))
-                is_rtl = 1;
+            if (is_rtl_cp(cp)) is_rtl = 1;
             if (cp >= 0x0621u && cp <= 0x064Au) has_ar = 1;
             raw_cps[n++] = cp;
         }
@@ -936,6 +1002,16 @@ static void draw_run_pixels(const char* text, int len, float x, float y, float f
                 uint32_t tmp = draw_cps[l]; draw_cps[l] = draw_cps[hi]; draw_cps[hi] = tmp;
             }
         }
+        float sx = 1.0f;
+        if (is_rtl && n > 0) {
+            float raw_w = 0.0f;
+            for (int i = 0; i < n; i++) {
+                GlyphEntry* e = glyph_ensure(draw_cps[i], style, px, is_mono);
+                raw_w += glyph_step(draw_cps[i], e, font_size, scale, is_heading);
+            }
+            sx = rtl_fit_scale(text + chunk_start, idx - chunk_start, raw_w, font_size,
+                               is_bold, is_italic, is_mono, is_heading);
+        }
         FT_UInt prev_gi = 0;
         for (int i = 0; i < n; i++) {
             uint32_t cp = draw_cps[i];
@@ -944,18 +1020,18 @@ static void draw_run_pixels(const char* text, int len, float x, float y, float f
                 if (prev_gi && gi) {
                     FT_Vector kv;
                     if (FT_Get_Kerning(face, prev_gi, gi, FT_KERNING_UNFITTED, &kv) == 0)
-                        pen += ((float)kv.x / 64.0f) * scale;
+                        pen += ((float)kv.x / 64.0f) * scale * sx;
                 }
                 prev_gi = gi;
             }
             GlyphEntry* e = glyph_ensure(cp, style, px, is_mono);
             if (e && e->aw > 0) {
-                // Device-space glyph origin: pen + (bitmap_left, baseline - top).
-                int gx = (int)floorf(pen + 0.5f) + (int)e->left;
+                // Device-space glyph origin: pen + (bitmap_left*sx, baseline - top).
+                int gx = (int)floorf(pen + 0.5f) + (int)floorf((float)e->left * sx + 0.5f);
                 int gy = (int)floorf(baseline - (float)e->top + 0.5f);
-                blit_glyph(gx, gy, e, r, gg, b, a);
+                blit_glyph_sx(gx, gy, e, sx, r, gg, b, a);
             }
-            pen += glyph_step(cp, e, font_size, scale, is_heading);
+            pen += glyph_step(cp, e, font_size, scale, is_heading) * sx;
         }
     }
 }
@@ -1071,14 +1147,59 @@ static void draw_link_underline(float x, float y, float w, float font_size, int 
     fill_rect_px(x, uy, w, th, r, gg, b, a);
 }
 
+// Coalesce contiguous same-line selection rects into a single rectangle per
+// line before alpha-blending so adjacent words never double-blend at seams.
+typedef struct {
+    int active;
+    float doc_y;
+    float x0, y0, x1, y1;
+    int has_prev_row;
+    float prev_doc_y;
+    int prev_y1;
+} SelBandState;
+
+static void sel_band_flush(SelBandState* s) {
+    if (!s->active) return;
+    int iy0 = (int)floorf(s->y0);
+    int iy1 = (int)ceilf(s->y1);
+    if (s->has_prev_row && s->doc_y > s->prev_doc_y && iy0 <= s->prev_y1 + 8) {
+        iy0 = s->prev_y1;
+    }
+    if (iy1 > iy0 && s->x1 > s->x0) {
+        fill_rect_px(s->x0, (float)iy0, s->x1 - s->x0, (float)(iy1 - iy0), 56, 148, 250, 82);
+        s->has_prev_row = 1;
+        s->prev_doc_y = s->doc_y;
+        s->prev_y1 = iy1;
+    }
+    s->active = 0;
+}
+
+static void sel_band_add(SelBandState* s, float doc_y, float x0, float y0, float x1, float y1) {
+    if (x1 <= x0 || y1 <= y0) return;
+    if (s->active && fabsf(doc_y - s->doc_y) < 6.0f) {
+        if (x0 < s->x0) s->x0 = x0;
+        if (x1 > s->x1) s->x1 = x1;
+        if (y0 < s->y0) s->y0 = y0;
+        if (y1 > s->y1) s->y1 = y1;
+        return;
+    }
+    sel_band_flush(s);
+    s->active = 1;
+    s->doc_y = doc_y;
+    s->x0 = x0; s->y0 = y0; s->x1 = x1; s->y1 = y1;
+}
+
 static void paint_selection_highlight(void) {
     if ((g_has_selection == 0 && g_select_all == 0) || g_text_record_count <= 0) return;
+    SelBandState band;
+    memset(&band, 0, sizeof(band));
     if (g_select_all) {
         for (int q = 0; q < g_text_record_count; q++) {
             QuadTextRecord* rec = &g_text_records[q];
             float view_y = rec->doc_y - g_scroll_y;
-            fill_rect_px(rec->x, view_y, rec->w, rec->h, 56, 148, 250, 82);
+            sel_band_add(&band, rec->doc_y, rec->x, view_y, rec->x + rec->w, view_y + rec->h);
         }
+        sel_band_flush(&band);
         return;
     }
     float p1x = g_sel_sx, p1y = g_sel_sy, p2x = g_sel_ex, p2y = g_sel_ey;
@@ -1151,7 +1272,7 @@ static void paint_selection_highlight(void) {
                 float glo = fmaxf_(prev->x + prev->w, span_lo);
                 float ghi = fminf_(rec->x, span_hi);
                 if (ghi > glo)
-                    fill_rect_px(glo, view_y, ghi - glo, rec->h, 56, 148, 250, 82);
+                    sel_band_add(&band, rec->doc_y, glo, view_y, ghi, view_y + rec->h);
             }
         }
         if (is_first_line && is_last_line) {
@@ -1177,9 +1298,10 @@ static void paint_selection_highlight(void) {
         if (c_end > c_start) {
             float x1 = rec->x + get_x_for_char_index(rec, c_start);
             float x2 = rec->x + get_x_for_char_index(rec, c_end);
-            fill_rect_px(x1, view_y, x2 - x1, rec->h, 56, 148, 250, 82);
+            if (x2 > x1) sel_band_add(&band, rec->doc_y, x1, view_y, x2, view_y + rec->h);
         }
     }
+    sel_band_flush(&band);
 }
 
 static void paint_copy_button(void) {
@@ -1517,6 +1639,109 @@ static int decode_png_libpng(const char* path, unsigned char** out_px, int* out_
     return 1;
 }
 
+// Runtime dlopen fallback for JPEG/GIF/WebP/BMP/TIFF/SVG via gdk-pixbuf
+// (zero link-time deps; opaque C API with no struct-layout coupling).
+static int decode_image_gdk_pixbuf(const char* path, unsigned char** out_px, int* out_w, int* out_h) {
+    static int tried = 0;
+    static void* (*fn_new)(const char*, void**) = NULL;
+    static int (*fn_w)(const void*) = NULL;
+    static int (*fn_h)(const void*) = NULL;
+    static int (*fn_rs)(const void*) = NULL;
+    static int (*fn_nc)(const void*) = NULL;
+    static unsigned char* (*fn_px)(const void*) = NULL;
+    static void (*fn_unref)(void*) = NULL;
+    if (!tried) {
+        tried = 1;
+        void* h = dlopen("libgdk_pixbuf-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
+        if (h) {
+            fn_new   = (void* (*)(const char*, void**))dlsym(h, "gdk_pixbuf_new_from_file");
+            fn_w     = (int (*)(const void*))dlsym(h, "gdk_pixbuf_get_width");
+            fn_h     = (int (*)(const void*))dlsym(h, "gdk_pixbuf_get_height");
+            fn_rs    = (int (*)(const void*))dlsym(h, "gdk_pixbuf_get_rowstride");
+            fn_nc    = (int (*)(const void*))dlsym(h, "gdk_pixbuf_get_n_channels");
+            fn_px    = (unsigned char* (*)(const void*))dlsym(h, "gdk_pixbuf_get_pixels");
+            fn_unref = (void (*)(void*))dlsym(h, "g_object_unref");
+            if (!fn_new || !fn_w || !fn_h || !fn_rs || !fn_nc || !fn_px || !fn_unref) fn_new = NULL;
+        }
+    }
+    if (!fn_new) return 0;
+    void* pb = fn_new(path, NULL);
+    if (!pb) return 0;
+    int w = fn_w(pb), hh = fn_h(pb), rs = fn_rs(pb), nc = fn_nc(pb);
+    unsigned char* src = fn_px(pb);
+    if (w <= 0 || hh <= 0 || w > 8192 || hh > 8192 || (nc != 3 && nc != 4) || rs < w * nc || !src) {
+        fn_unref(pb);
+        return 0;
+    }
+    unsigned char* px = (unsigned char*)malloc((size_t)w * (size_t)hh * 4);
+    if (!px) { fn_unref(pb); return 0; }
+    for (int y = 0; y < hh; y++) {
+        const unsigned char* srow = src + (size_t)y * (size_t)rs;
+        unsigned char* drow = px + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; x++) {
+            drow[4 * x + 0] = srow[nc * x + 0];
+            drow[4 * x + 1] = srow[nc * x + 1];
+            drow[4 * x + 2] = srow[nc * x + 2];
+            drow[4 * x + 3] = (nc == 4) ? srow[nc * x + 3] : 255;
+        }
+    }
+    fn_unref(pb);
+    *out_px = px;
+    *out_w = w;
+    *out_h = hh;
+    return 1;
+}
+
+// Secondary runtime dlopen fallback for JPEG via libturbojpeg (opaque API).
+static int decode_jpeg_turbojpeg(const char* path, unsigned char** out_px, int* out_w, int* out_h) {
+    static int tried = 0;
+    static void* (*fn_init)(void) = NULL;
+    static int (*fn_hdr)(void*, unsigned char*, unsigned long, int*, int*, int*) = NULL;
+    static int (*fn_dec)(void*, const unsigned char*, unsigned long, unsigned char*, int, int, int, int, int) = NULL;
+    static int (*fn_done)(void*) = NULL;
+    if (!tried) {
+        tried = 1;
+        void* h = dlopen("libturbojpeg.so.0", RTLD_LAZY | RTLD_LOCAL);
+        if (h) {
+            fn_init = (void* (*)(void))dlsym(h, "tjInitDecompress");
+            fn_hdr  = (int (*)(void*, unsigned char*, unsigned long, int*, int*, int*))dlsym(h, "tjDecompressHeader2");
+            fn_dec  = (int (*)(void*, const unsigned char*, unsigned long, unsigned char*, int, int, int, int, int))dlsym(h, "tjDecompress2");
+            fn_done = (int (*)(void*))dlsym(h, "tjDestroy");
+            if (!fn_init || !fn_hdr || !fn_dec || !fn_done) fn_init = NULL;
+        }
+    }
+    if (!fn_init) return 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long sz = ftell(f);
+    if (sz < 4 || sz > 32 * 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    unsigned char* buf = (unsigned char*)malloc((size_t)sz);
+    if (!buf) { fclose(f); return 0; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz || buf[0] != 0xFF || buf[1] != 0xD8) {
+        free(buf); fclose(f); return 0;
+    }
+    fclose(f);
+    void* tj = fn_init();
+    if (!tj) { free(buf); return 0; }
+    int w = 0, hh = 0, sub = 0;
+    if (fn_hdr(tj, buf, (unsigned long)sz, &w, &hh, &sub) != 0 || w <= 0 || hh <= 0 || w > 8192 || hh > 8192) {
+        fn_done(tj); free(buf); return 0;
+    }
+    unsigned char* px = (unsigned char*)malloc((size_t)w * (size_t)hh * 4);
+    if (!px) { fn_done(tj); free(buf); return 0; }
+    // TJPF_RGBA == 7 in turbojpeg.h.
+    if (fn_dec(tj, buf, (unsigned long)sz, px, w, w * 4, hh, 7, 0) != 0) {
+        free(px); fn_done(tj); free(buf); return 0;
+    }
+    fn_done(tj);
+    free(buf);
+    *out_px = px;
+    *out_w = w;
+    *out_h = hh;
+    return 1;
+}
+
 // Resolve relative path to absolute (#45: document-dir first). Remote URLs
 // pass through (they degrade to the placeholder: no network fetch v1).
 // Returns 1 and fills abs_out when a readable local file resolves.
@@ -1565,7 +1790,9 @@ static void image_load_completed(CachedImageRecord* rec);
 static void load_image_sync(CachedImageRecord* rec, const char* path) {
     unsigned char* px = 0;
     int w = 0, hh = 0;
-    if (decode_png_libpng(path, &px, &w, &hh)) {
+    if (decode_png_libpng(path, &px, &w, &hh) ||
+        decode_image_gdk_pixbuf(path, &px, &w, &hh) ||
+        decode_jpeg_turbojpeg(path, &px, &w, &hh)) {
         rec->px = px;
         rec->pw = w; rec->ph = hh;
         rec->natural_w = (float)w;

@@ -11,19 +11,30 @@ mkdir -p "$OUTPUT_DIR"
 # Plugin-cache root shared by the suite and the test binary (the seeding
 # cp below must land where read-test's stat-exists lookup probes).
 suite_cache_root() {
+    # Mirrors pluginCacheRoot() in src/main.zig: $HOME/Library/Caches if HOME
+    # is set, else $TMPDIR/read-plugin-cache if TMPDIR is set, else
+    # /tmp/read-plugin-cache. Under Git Bash / MSYS2 on Windows, MSYS exports
+    # HOME (translated to a Windows path like C:\Users\runneradmin) to native
+    # Win32 children, so read-test.exe DOES see HOME and probes
+    # $HOME/Library/Caches — matching bash's $HOME/Library/Caches directly.
+    if [ -n "${HOME:-}" ]; then
+        printf '%s/Library/Caches' "$HOME"
+        return
+    fi
+    if [ -n "${TMPDIR:-}" ]; then
+        printf '%s/read-plugin-cache' "$TMPDIR"
+        return
+    fi
     case "$(uname -s)" in
         MINGW*|MSYS*|CYGWIN*)
-            # Windows: the exe never sees MSYS's HOME/TMPDIR synthesis, so
-            # pluginCacheRoot falls to "/tmp/..." which resolves against the
-            # current working directory's drive (C: on dev boxes, D: on GitHub
-            # Actions runners). Derive the drive letter from pwd -W so seeding
-            # lands on the exact volume read-test.exe probes.
+            # Fallback only when HOME and TMPDIR are both unset: Win32 resolves
+            # "/tmp/read-plugin-cache" against the cwd's drive letter, whereas
+            # MSYS's /tmp is a virtual mount.
             drv=$(pwd -W | cut -c1 | tr 'A-Z' 'a-z')
             printf '/%s/tmp/read-plugin-cache' "$drv"
             ;;
         *)
-            if [ -n "${HOME:-}" ]; then printf '%s/Library/Caches' "$HOME";
-            else printf '%s/read-plugin-cache' "${TMPDIR:-/tmp}"; fi
+            printf '/tmp/read-plugin-cache'
             ;;
     esac
 }

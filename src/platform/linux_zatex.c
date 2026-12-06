@@ -232,7 +232,9 @@ static uint16_t zatex_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
         }
         face = z.faces[font];
     }
-    return (uint16_t)FT_Get_Char_Index(face, (FT_ULong)cp);
+    FT_UInt gi = FT_Get_Char_Index(face, (FT_ULong)cp);
+    if (!gi && cp == 0x20D7u) gi = FT_Get_Char_Index(face, 0x2192u);
+    return (uint16_t)gi;
 }
 
 // Advance in thousandths of an em (engine unit), at the 100-unit face.
@@ -530,7 +532,7 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
         double acc = 0.0;
         for (uint32_t k = 0; k < rn->glyph_count; k++) {
             uint16_t gl = zatex_glyphs[rn->glyph_start + k];
-            if (FT_Load_Glyph(face, (FT_UInt)gl, FT_LOAD_RENDER) != 0) {
+            if (!gl || FT_Load_Glyph(face, (FT_UInt)gl, FT_LOAD_RENDER) != 0) {
                 acc += zatex_adv_cache[rn->glyph_start + k];
                 continue;
             }
@@ -659,7 +661,8 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
         for (uint32_t k = 0; k < rn->glyph_count; k++) {
             uint32_t idx = rn->glyph_start + k;
             int adv = zatex_adv_cache[idx];
-            if (FT_Load_Glyph(face, (FT_UInt)zatex_glyphs[idx], FT_LOAD_RENDER) == 0) {
+            uint16_t gl = zatex_glyphs[idx];
+            if (gl && FT_Load_Glyph(face, (FT_UInt)gl, FT_LOAD_RENDER) == 0) {
                 FT_Bitmap *bm = &face->glyph->bitmap;
                 int dx = (int)(bx + (float)acc * step + 0.5f) + face->glyph->bitmap_left;
                 int dy = (int)(baseline - (float)face->glyph->bitmap_top + 0.5f);

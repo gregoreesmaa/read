@@ -165,10 +165,10 @@ static struct {
 #endif
 } z;
 
+#ifdef TEST_HOOKS
 static int zatex_adopt_w(const WCHAR *path) {
     HMODULE m = LoadLibraryW(path);
     if (!m) return 0;
-#ifdef TEST_HOOKS
     ZatexLayoutFn fn = (ZatexLayoutFn)GetProcAddress(m, "zatex_layout_utf8");
     if (!fn) {
         FreeLibrary(m);
@@ -181,12 +181,6 @@ static int zatex_adopt_w(const WCHAR *path) {
     z.engine_caps = caps;
     z.negotiated_ex = z.layout_ex != NULL && (!cf || (caps & ZATEX_CAP_X_SCALE) != 0);
     return 1;
-#else
-    z.layout_ex = (ZatexLayoutExFn)GetProcAddress(m, "zatex_layout_utf8_ex");
-    if (z.layout_ex) return 1;
-    FreeLibrary(m);
-    return 0;
-#endif
 }
 
 static int zatex_adopt_env(const WCHAR *var) {
@@ -200,12 +194,27 @@ static int zatex_adopt_env(const WCHAR *var) {
 static void zatex_try_load(void) {
     if (z.tried_load) return;
     z.tried_load = 1;
-#ifdef TEST_HOOKS
     if (zatex_adopt_env(L"ZATEX_TEST_DYLIB")) return;
-#endif
     if (zatex_adopt_env(L"READ_ZATEX_LIB")) return;
     (void)zatex_adopt_w(L"zatex.dll");
 }
+#else
+static __attribute__((noinline)) void zatex_adopt_w(const WCHAR *path) {
+    HMODULE m = LoadLibraryW(path);
+    if (!m) return;
+    z.layout_ex = (ZatexLayoutExFn)GetProcAddress(m, "zatex_layout_utf8_ex");
+    if (!z.layout_ex) FreeLibrary(m);
+}
+
+static void zatex_try_load(void) {
+    if (z.tried_load) return;
+    z.tried_load = 1;
+    static WCHAR buf[1024];
+    DWORD n = GetEnvironmentVariableW(L"READ_ZATEX_LIB", buf, 1023);
+    if (n - 1u < 1022u) zatex_adopt_w(buf);
+    if (!z.layout_ex) zatex_adopt_w(L"zatex.dll");
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Metrics provider over one cached GDI math face.
@@ -257,7 +266,6 @@ static void zatex_load_cmap_f12(HDC dc) {
 static uint16_t zatex_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
     (void)ctx;
     (void)font;
-    if (cp > 0x10FFFF || (cp - 0xD800u) < 0x800u) return 0;
     const unsigned char *base = z.cmap_groups;
     uint32_t lo = 0, hi = z.cmap_f12_groups;
     while (lo < hi) {
@@ -267,7 +275,7 @@ static uint16_t zatex_glyph_id(const void *ctx, uint16_t font, uint32_t cp) {
         if (cp < start) hi = mid;
         else if (cp > zatex_be32(g + 4)) lo = mid + 1;
         else {
-            uint64_t gid = (uint64_t)zatex_be32(g + 8) + (cp - start);
+            uint32_t gid = zatex_be32(g + 8) + (cp - start);
             return gid <= 0xFFFFu ? (uint16_t)gid : 0;
         }
     }
@@ -289,21 +297,20 @@ static HFONT zatex_make_font(int px, const WCHAR *name) {
 static int zatex_ensure_face(void) {
     if (z.face_name) return 1;
     static const WCHAR *const cands[] = { L"STIX Two Math", L"Cambria Math" };
-    if (!z.dc) z.dc = GetDC(NULL);
     HDC dc = z.dc;
+    if (!dc) z.dc = dc = GetDC(NULL);
     if (!dc) return 0;
     for (unsigned k = 0; k < 2; k++) {
         HFONT f = zatex_make_font(ZATEX_FONT_PX, cands[k]);
         if (!f) continue;
         HFONT old = (HFONT)SelectObject(dc, f);
         WCHAR actual[LF_FACESIZE];
-        int ok = GetTextFaceW(dc, LF_FACESIZE, actual) > 0 && _wcsicmp(actual, cands[k]) == 0;
-        if (ok) {
+        actual[0] = 0;
+        GetTextFaceW(dc, LF_FACESIZE, actual);
+        if (_wcsicmp(actual, cands[k]) == 0)
             zatex_load_cmap_f12(dc);
-            ok = zatex_glyph_id(NULL, 0, 0x2215) != 0;
-        }
         SelectObject(dc, old);
-        if (ok) {
+        if (zatex_glyph_id(NULL, 0, 0x2215)) {
             z.face_name = cands[k];
             z.face_font = f;
             z.face_px = ZATEX_FONT_PX;
@@ -317,7 +324,7 @@ static int zatex_ensure_face(void) {
 // Realized math font at px (one-entry cache; runs vary per formula).
 static HFONT zatex_font_at(int px) {
     if (px < 1) px = 1;
-    if (z.face_font && z.face_px == px) return z.face_font;
+    if (z.face_px == px) return z.face_font;
     if (z.face_font) DeleteObject(z.face_font);
     z.face_font = zatex_make_font(px, z.face_name);
     z.face_px = z.face_font ? px : 0;
@@ -333,13 +340,14 @@ static int32_t zatex_advance(const void *ctx, uint16_t font, uint16_t glyph) {
     if (glyph) {
         HFONT f = zatex_font_at(ZATEX_FONT_PX);
         if (f) {
-            HFONT old = (HFONT)SelectObject(z.dc, f);
+            HDC dc = z.dc;
+            HFONT old = (HFONT)SelectObject(dc, f);
             ABC abc;
-            if (GetCharABCWidthsI(z.dc, glyph, 1, NULL, &abc)) {
+            if (GetCharABCWidthsI(dc, glyph, 1, NULL, &abc)) {
                 int adv = abc.abcA + abc.abcB + abc.abcC;
                 if (adv >= 0) units = adv * 10;
             }
-            SelectObject(z.dc, old);
+            SelectObject(dc, old);
         }
     }
     return units;
@@ -376,7 +384,7 @@ static uint64_t zatex_key_of(const char *s, int n, int display) {
     }
     h ^= (uint64_t)(display != 0);
     h *= 0x100000001b3ULL;
-    return h ? h : 1;
+    return h | 1;
 }
 
 static __attribute__((noinline)) void zatex_diag(const char *msg) {
@@ -388,7 +396,13 @@ static int zatex_layout_once(const char *tex, int tex_len, int display) {
     zatex_try_load();
     ZatexLayout *out = &zatex_lo;
 #ifdef TEST_HOOKS
-    if (!z.layout || !zatex_ensure_face()) return ZATEX_UNAVAILABLE;
+    if (!z.layout || !zatex_ensure_face()) {
+        if (!z.missing_noticed) {
+            z.missing_noticed = 1;
+            zatex_diag("read: zatex.dll unavailable\n");
+        }
+        return ZATEX_UNAVAILABLE;
+    }
     memset(out, 0, sizeof(*out));
     int32_t rc = z.negotiated_ex
         ? z.layout_ex(tex, (size_t)tex_len, display, &zatex_metrics,
@@ -414,8 +428,14 @@ static int zatex_layout_once(const char *tex, int tex_len, int display) {
         return ZATEX_OK;
     }
 #else
-    if (!z.layout_ex || !zatex_ensure_face()) return ZATEX_UNAVAILABLE;
-    memset(out, 0, sizeof(*out));
+    if (!z.layout_ex || !zatex_ensure_face()) {
+        if (!z.missing_noticed) {
+            z.missing_noticed = 1;
+            zatex_diag("read: zatex.dll unavailable\n");
+        }
+        return ZATEX_UNAVAILABLE;
+    }
+    for (size_t i = 0; i < sizeof(*out) / 8; i++) ((volatile uint64_t *)out)[i] = 0;
     int32_t rc = z.layout_ex(tex, (size_t)tex_len, display, &zatex_metrics,
                              zatex_runs_x, ZATEX_RUNS_CAP, ZATEX_RUN_SIZE_CUR,
                              zatex_rules, ZATEX_RULES_CAP,
@@ -439,8 +459,7 @@ static int zatex_layout_once(const char *tex, int tex_len, int display) {
 
 int platform_math_last_error(const char *tex, int tex_len, int display,
                              unsigned int *out_offset, int *out_code) {
-    if (!tex || tex_len <= 0 || z.err_key == 0) return 0;
-    if (zatex_key_of(tex, tex_len, display) != z.err_key) return 0;
+    if (!tex || tex_len <= 0 || zatex_key_of(tex, tex_len, display) != z.err_key) return 0;
     if (out_offset) *out_offset = z.err_offset;
     if (out_code) *out_code = z.err_code;
     return 1;
@@ -702,20 +721,26 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
 
 int platform_math_size(const char *tex, int tex_len, int display, float font_px,
                        float *out_w, float *out_above, float *out_below) {
-    float s = 0.0f;
-    int st = ZATEX_FALLBACK;
-    if (font_px > 0) {
-        st = zatex_layout_once(tex, tex_len, display);
-        if (st == ZATEX_UNAVAILABLE && !z.missing_noticed) {
-            z.missing_noticed = 1;
-            zatex_diag("read: zatex.dll unavailable\n");
-        }
-        if (st == ZATEX_OK) s = font_px * 0.001f;
-    }
-    if (out_w) *out_w = (float)(int32_t)zatex_lo.width * s;
-    if (out_above) *out_above = (float)(int32_t)zatex_lo.height_above * s;
-    if (out_below) *out_below = (float)(int32_t)zatex_lo.depth_below * s;
+    int st = font_px > 0 ? zatex_layout_once(tex, tex_len, display) : ZATEX_FALLBACK;
+    float s = st == ZATEX_OK ? font_px * 0.001f : 0.0f;
+    float *outs[3] = { out_w, out_above, out_below };
+    const uint32_t *dims = &zatex_lo.width;
+    for (int i = 0; i < 3; i++)
+        if (outs[i]) *outs[i] = (float)(int32_t)dims[i] * s;
     return st;
+}
+
+static __attribute__((noinline)) int zatex_round(float base, int32_t u, float s) {
+    return (int)(base + (float)u * s + 0.5f);
+}
+
+static __attribute__((noinline)) int zatex_set_xform(HDC dc, uint16_t xs_u, int ox) {
+    if (!xs_u || xs_u == 1000) return 0;
+    static XFORM xf = { 0, 0, 0, 1.0f, 0, 0 };
+    float xs = (float)xs_u * 0.001f;
+    xf.eM11 = xs;
+    xf.eDx = (float)ox * (1.0f - xs);
+    return SetGraphicsMode(dc, GM_ADVANCED) ? SetWorldTransform(dc, &xf) : 0;
 }
 
 // Draw a laid-out formula: rules as filled rects, runs via ExtTextOutW
@@ -762,10 +787,9 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
     // Rules first (ambient paint; macos_zatex.m rule arm, same snap).
     for (uint32_t i = 0; i < zatex_lo.nrules; i++) {
         ZatexRule *rl = &zatex_rules[i];
-        float ry = y_top + (float)rl->y * s;
-        int y0 = (int)(ry + 0.5f), y1 = (int)(ry + (float)(int32_t)rl->h * s + 0.5f);
-        if (y1 <= y0) y1 = y0 + 1;
-        fill_rgba(x + (float)rl->x * s, (float)y0, (float)(int32_t)rl->w * s, (float)(y1 - y0), r, g, b, a);
+        int y0 = zatex_round(y_top, rl->y, s);
+        int h = zatex_round(y_top, rl->y + (int32_t)rl->h, s) - y0;
+        fill_rgba(x + (float)rl->x * s, (float)y0, (float)(int32_t)rl->w * s, (float)(h > 0 ? h : 1), r, g, b, a);
     }
     int prev_bk = SetBkMode(dc, TRANSPARENT);
     COLORREF base_c = RGB(r, g, b);
@@ -774,20 +798,15 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
     for (uint32_t i = 0; i < zatex_lo.nruns; i++) {
         ZatexRunX *rn = &zatex_runs_x[i];
         if (!rn->glyph_count || !rn->size_units || rn->glyph_start + rn->glyph_count > ZATEX_GLYPHS_CAP) continue;
-        HFONT f = zatex_font_at((int)(s * (float)rn->size_units + 0.5f));
+        HFONT f = zatex_font_at(zatex_round(0.0f, rn->size_units, s));
         if (!f) continue;
         SetTextColor(dc, rn->color ? (__builtin_bswap32(rn->color) & 0xFFFFFFu) : base_c);
         HFONT old = (HFONT)SelectObject(dc, f);
-        int ox = (int)(x + (float)rn->x * s + 0.5f);
-        int oy = (int)(y_top + (float)rn->baseline_y * s + 0.5f);
         TEXTMETRICW rtm;
-        if (GetTextMetricsW(dc, &rtm) && rtm.tmAscent > 0) oy -= rtm.tmAscent;
-        int gm = 0;
-        if (rn->x_scale && rn->x_scale != 1000 && SetGraphicsMode(dc, GM_ADVANCED)) {
-            float xs = (float)rn->x_scale * 0.001f;
-            XFORM xf = { xs, 0.0f, 0.0f, 1.0f, (float)ox * (1.0f - xs), 0.0f };
-            gm = SetWorldTransform(dc, &xf);
-        }
+        int asc = (GetTextMetricsW(dc, &rtm) && rtm.tmAscent > 0) ? rtm.tmAscent : 0;
+        int ox = zatex_round(x, rn->x, s);
+        int oy = zatex_round(y_top, rn->baseline_y, s) - asc;
+        int gm = zatex_set_xform(dc, rn->x_scale, ox);
         _Static_assert(sizeof(WCHAR) == sizeof(uint16_t), "WCHAR must match uint16_t");
         ExtTextOutW(dc, ox, oy, ETO_GLYPH_INDEX, NULL,
                     (const WCHAR *)&zatex_glyphs[rn->glyph_start], rn->glyph_count, NULL);

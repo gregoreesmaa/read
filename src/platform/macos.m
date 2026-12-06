@@ -504,7 +504,16 @@ static NSFont* font_resolve_uncached(float font_size, int is_bold, int is_italic
     NSFont* f = nil;
     if (is_bold && is_italic) {
         f = [NSFont fontWithName:@"IBMPlexSerif-BoldItalic" size:font_size];
-        if (!f) f = diet_body_font(font_size, 1, 1);
+        if (!f) {
+            // Synthesize bold-italic by shearing IBMPlexSerif-Bold so advance
+            // widths match SERIF_FONT_BOLD_WIDTHS exactly (no word-space collapse).
+            NSFont* bold = [NSFont fontWithName:@"IBMPlexSerif-Bold" size:font_size];
+            if (bold) {
+                CGAffineTransform oblique = CGAffineTransformMake(1.0f, 0.0f, 0.21f, 1.0f, 0.0f, 0.0f);
+                CTFontRef ct = CTFontCreateCopyWithAttributes((__bridge CTFontRef)bold, (CGFloat)font_size, &oblique, NULL);
+                if (ct) f = (__bridge_transfer NSFont*)ct;
+            }
+        }
     } else if (is_bold) {
         f = [NSFont fontWithName:@"IBMPlexSerif-Bold" size:font_size];
     } else if (is_italic) {
@@ -1079,6 +1088,51 @@ static void display_push(int force) {
     [self addTrackingArea:area];
 }
 
+// Coalesce contiguous same-line selection rects into a single integer-quantized
+// band per row before alpha-blending, eliminating double-blended vertical seams
+// at inter-word boundaries while keeping clipped vs unclipped parity exact.
+typedef struct {
+    int active;
+    float doc_y;
+    float x0, y0, x1, y1;
+    int has_prev_row;
+    float prev_doc_y;
+    float prev_y1;
+} SelBandState;
+
+static void sel_band_flush(CGContextRef ctx, SelBandState* s) {
+    if (!s->active) return;
+    float qx0 = floorf(s->x0);
+    float qx1 = ceilf(s->x1);
+    float qy0 = floorf(s->y0);
+    float qy1 = ceilf(s->y1);
+    if (s->has_prev_row && s->doc_y > s->prev_doc_y && qy0 <= s->prev_y1 + 8.0f) {
+        qy0 = s->prev_y1;
+    }
+    if (qy1 > qy0 && qx1 > qx0) {
+        CGContextFillRect(ctx, CGRectMake(qx0, qy0, qx1 - qx0, qy1 - qy0));
+        s->has_prev_row = 1;
+        s->prev_doc_y = s->doc_y;
+        s->prev_y1 = qy1;
+    }
+    s->active = 0;
+}
+
+static void sel_band_add(CGContextRef ctx, SelBandState* s, float doc_y, float x0, float y0, float x1, float y1) {
+    if (x1 <= x0 || y1 <= y0) return;
+    if (s->active && fabsf(doc_y - s->doc_y) < 6.0f) {
+        if (x0 < s->x0) s->x0 = x0;
+        if (x1 > s->x1) s->x1 = x1;
+        if (y0 < s->y0) s->y0 = y0;
+        if (y1 > s->y1) s->y1 = y1;
+        return;
+    }
+    sel_band_flush(ctx, s);
+    s->active = 1;
+    s->doc_y = doc_y;
+    s->x0 = x0; s->y0 = y0; s->x1 = x1; s->y1 = y1;
+}
+
 // Flowing per-line selection highlight over the rebuilt text records.
 // Shared by live drawRect and headless screenshots so --select captures
 // exercise the real painter (regression: highlight used to render as a
@@ -1087,12 +1141,13 @@ static __attribute__((noinline)) void paint_selection_highlight(CGContextRef ctx
 // Draw flowing standard text selection highlight
 if ((g_has_selection || g_select_all) && g_text_record_count > 0) {
     CGContextSetRGBFillColor(ctx, 0.22f, 0.58f, 0.98f, 0.32f);
+    SelBandState band = {0};
 
     if (g_select_all) {
         for (int q = 0; q < g_text_record_count; q++) {
             QuadTextRecord* rec = &g_text_records[q];
             float view_y = rec->doc_y - g_scroll_y;
-            CGContextFillRect(ctx, CGRectMake(rec->x, view_y, rec->w, rec->h));
+            sel_band_add(ctx, &band, rec->doc_y, rec->x, view_y, rec->x + rec->w, view_y + rec->h);
         }
     } else {
         NSPoint pt1 = g_select_start;
@@ -1241,11 +1296,7 @@ if ((g_has_selection || g_select_all) && g_text_record_count > 0) {
                     float glo = fmaxf(prev->x + prev->w, span_lo);
                     float ghi = fminf(rec->x, span_hi);
                     if (ghi > glo) {
-                        // Same quantization as the char-range fill below:
-                        // the gap bridge's fractional edges must agree
-                        // clipped vs unclipped (2026-10 gestures 5/12/13).
-                        float qglo = floorf(glo), qgy = floorf(view_y);
-                        CGContextFillRect(ctx, CGRectMake(qglo, qgy, ceilf(ghi) - qglo, ceilf(view_y + rec->h) - qgy));
+                        sel_band_add(ctx, &band, rec->doc_y, glo, view_y, ghi, view_y + rec->h);
                     }
                 }
             }
@@ -1302,19 +1353,11 @@ if ((g_has_selection || g_select_all) && g_text_record_count > 0) {
                 if (g_text_record_count < 400)
                     DBGLOG("EV hlpaint q=%d cs=%d ce=%d x=%.2f w=%.2f x1=%.2f x2=%.2f vy=%.2f h=%.2f txt=%.12s", q, c_start, c_end, rec->x, rec->w, x1, x2, view_y, rec->h, rec->text);
 #endif
-                // Quantize once here (floor/ceil outward) so the fill's
-                // fractional edges land on identical device pixels whether
-                // the pass paints clipped (incremental, damage rect) or
-                // unclipped (fresh): unclipped translucent fills blend the
-                // same fractional edge coverage differently than clipped
-                // ones, leaving 1px fringe/residue on drag-back (2026-10:
-                // gestures 5/12/13, all fractional endpoint coords). Same
-                // rule as selection_bounds_expanded's damage quantization.
-                float qx1 = floorf(x1), qy = floorf(view_y);
-                CGContextFillRect(ctx, CGRectMake(qx1, qy, ceilf(x2) - qx1, ceilf(view_y + rec->h) - qy));
+                if (x2 > x1) sel_band_add(ctx, &band, rec->doc_y, x1, view_y, x2, view_y + rec->h);
             }
         }
     }
+    sel_band_flush(ctx, &band);
 }
 }
 
