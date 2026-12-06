@@ -88,6 +88,7 @@ static void read_open_file_url(NSURL* u); // defined at end-of-file (#43)
 static NSURL* read_drop_url(id sender); // defined at end-of-file (#43)
 static int image_url_is_remote(NSString* s); // defined at end-of-file
 static NSURLSession* image_session(void); // defined at end-of-file
+static void image_fetch_start(int slot, uint64_t gen, NSURL* u); // defined at end-of-file
 static int image_path_exists_joined(const char* dir, NSString* rel); // ditto
 // Heading outline picker (#48): C core at end-of-file. Trivial wrappers
 // are inlined into the delegate methods below (a call costs more than the
@@ -389,6 +390,10 @@ static void paint_copy_button(CGContextRef ctx);
 static NSFont* diet_body_font(float size, int is_bold, int is_italic);
 static NSFont* diet_heading_font(float size, int is_bold);
 static NSFont* diet_mono_font(float size, int unused);
+// RTL/BiDi slot-fit helpers (defined at end-of-file per SIZE NOTE).
+static int run_has_rtl(const char* text, int len);
+static float rtl_fit_scale(const char* text, int len, float raw_w, float font_size,
+                           int is_bold, int is_italic, int is_mono, int is_heading);
 
 static void register_app_fonts(void) {
     static BOOL registered = NO;
@@ -458,10 +463,10 @@ static NSFont* get_font_for_style(float font_size, int is_bold, int is_italic, i
     if (fe->occupied && fe->key == fkey && fe->size == font_size && fe->font) return fe->font;
     NSFont* resolved = font_resolve_uncached(font_size, is_bold, is_italic, is_mono, is_heading);
     if (resolved) {
-        if (fe->occupied && fe->font) CFRelease((__bridge CFTypeRef)fe->font);
         fe->key = fkey;
         fe->size = font_size;
         fe->font = resolved;
+        fe->occupied = 1;
     }
     return resolved;
 }
@@ -500,7 +505,16 @@ static NSFont* font_resolve_uncached(float font_size, int is_bold, int is_italic
     NSFont* f = nil;
     if (is_bold && is_italic) {
         f = [NSFont fontWithName:@"IBMPlexSerif-BoldItalic" size:font_size];
-        if (!f) f = [NSFont fontWithName:@"IBMPlexSerif-Bold" size:font_size];
+        if (!f) {
+            // Synthesize bold-italic by shearing IBMPlexSerif-Bold so advance
+            // widths match SERIF_FONT_BOLD_WIDTHS exactly (no word-space collapse).
+            NSFont* bold = [NSFont fontWithName:@"IBMPlexSerif-Bold" size:font_size];
+            if (bold) {
+                CGAffineTransform oblique = CGAffineTransformMake(1.0f, 0.0f, 0.21f, 1.0f, 0.0f, 0.0f);
+                CTFontRef ct = CTFontCreateCopyWithAttributes((__bridge CTFontRef)bold, (CGFloat)font_size, &oblique, NULL);
+                if (ct) f = (__bridge_transfer NSFont*)ct;
+            }
+        }
     } else if (is_bold) {
         f = [NSFont fontWithName:@"IBMPlexSerif-Bold" size:font_size];
     } else if (is_italic) {
@@ -549,6 +563,7 @@ typedef struct {
     CGImageRef slice;  // retained no-copy view into g_atlas_img, made once
     float w, h;        // shaped advance incl. trailing space
     float ascent, descent;
+    float scale_x;     // <= 1.0 horizontal fit for overflowing RTL runs
     short ax, ay, aw, ah; // atlas UV rect in device px (aw==0 => not rasterized)
     uint8_t occupied;
 } ShapedEntry;
@@ -692,62 +707,12 @@ static inline float heading_kern_pts(float font_size, int is_heading) {
     return is_heading ? -0.015f * font_size : 0.0f;
 }
 
-// Chunked entry for long runs (issue #388): shapes the head piece (which
-// carries the cached CTLine + metrics) then a chain of cached 448 B tail
-// pieces linked through slice/aw (repurposed: slice==NULL + aw>0 marks a
-// chunk link, never rasterized). Sizing sums advances; drawing walks the
-// chain. Bounded: 8 links cover ~4 KiB; longer runs take the legacy path.
-#define SHAPE_CHUNK_LEN 448
-#define SHAPE_CHUNK_LINKS 8
-typedef struct ShapeChunk { ShapedEntry* pieces[SHAPE_CHUNK_LINKS + 1]; int n; } ShapeChunk;
-
-// Forward: the single-piece shaper below.
-static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
-                              int is_bold, int is_italic, int is_mono, int is_heading,
-                              int rasterize);
-
-// Chunk a long run into cacheable pieces; fills c, returns head or NULL.
-// Every piece shapes through the normal cache (hits stay hits), so a long
-// line costs one NSString per NEW piece and zero per frame thereafter.
-static ShapedEntry* shape_run_chunked(const char* text, int len, float font_size,
+// Shape (or hit) a run. Long runs (>= 511 B) return NULL and fall through
+// cleanly to draw_text_legacy.
+static ShapedEntry* shape_run(const char* text, int len, float font_size,
                               int is_bold, int is_italic, int is_mono, int is_heading,
                               int rasterize) {
-    static ShapeChunk s_chunk; // main thread only, like all shaping state
-    ShapedEntry* head = shape_run_piece(text, SHAPE_CHUNK_LEN, font_size,
-                                        is_bold, is_italic, is_mono, is_heading, rasterize);
-    if (!head || !head->line) return NULL;
-    s_chunk.pieces[0] = head;
-    s_chunk.n = 1;
-    int off = SHAPE_CHUNK_LEN;
-    while (off < len && s_chunk.n <= SHAPE_CHUNK_LINKS) {
-        int take = len - off > SHAPE_CHUNK_LEN ? SHAPE_CHUNK_LEN : len - off;
-        ShapedEntry* p = shape_run_piece(text + off, take, font_size,
-                                         is_bold, is_italic, is_mono, is_heading, rasterize);
-        if (!p || !p->line) return NULL;
-        s_chunk.pieces[s_chunk.n++] = p;
-        off += take;
-    }
-    if (off < len) return NULL; // past the link budget: caller goes legacy
-    // Sum advances into the head (draw walks s_chunk, sizing reads head).
-    float w = 0, h = 0, asc = 0, desc = 0;
-    for (int k = 0; k < s_chunk.n; k++) {
-        w += s_chunk.pieces[k]->w;
-        if (s_chunk.pieces[k]->h > h) h = s_chunk.pieces[k]->h;
-        if (s_chunk.pieces[k]->ascent > asc) asc = s_chunk.pieces[k]->ascent;
-        if (s_chunk.pieces[k]->descent > desc) desc = s_chunk.pieces[k]->descent;
-    }
-    head->w = w;
-    head->h = h;
-    head->ascent = asc;
-    head->descent = desc;
-    return head;
-}
-
-// Shape (or hit) one cacheable piece. Single-piece body shared by short
-// runs (direct) and long runs (via the chunker above, one call per piece).
-static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
-                              int is_bold, int is_italic, int is_mono, int is_heading,
-                              int rasterize) {
+    if (!text || len <= 0 || len >= 511) return NULL;
     uint64_t key = shape_key(text, len, font_size, is_bold, is_italic, is_mono, is_heading);
     ShapedEntry* e = &g_shape_cache[key % SHAPE_CACHE_CAP];
     if (e->occupied && e->key == key && e->len == len &&
@@ -758,7 +723,8 @@ static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
             NSString* rstr = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
             if (rstr) {
                 NSFont* rfont = get_font_for_style(font_size, is_bold, is_italic, is_mono, is_heading);
-                shape_rasterize_entry(e, rfont, rstr, heading_kern_pts(font_size, is_heading));
+                float rkern = run_has_rtl(text, len) ? 0.0f : heading_kern_pts(font_size, is_heading);
+                shape_rasterize_entry(e, rfont, rstr, rkern);
             }
         }
         return e;
@@ -768,12 +734,16 @@ static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
     NSString* str = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
     if (!str) return NULL;
     NSFont* nsFont = get_font_for_style(font_size, is_bold, is_italic, is_mono, is_heading);
-    CTLineRef line = ctline_with_font(str, nsFont, NULL, heading_kern_pts(font_size, is_heading));
+    int is_rtl = run_has_rtl(text, len);
+    float kern = is_rtl ? 0.0f : heading_kern_pts(font_size, is_heading);
+    CTLineRef line = ctline_with_font(str, nsFont, NULL, kern);
     if (!line) return NULL;
 
     CGFloat ascent, descent, leading;
     double mw = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
     double trailing = CTLineGetTrailingWhitespaceWidth(line);
+    float raw_w = (float)(mw + trailing);
+    float sx = is_rtl ? rtl_fit_scale(text, len, raw_w, font_size, is_bold, is_italic, is_mono, is_heading) : 1.0f;
 
     if (e->occupied) {
         if (e->line) CFRelease(e->line);
@@ -783,28 +753,17 @@ static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
     e->len = len;
     memcpy(e->head, text, len < 8 ? len : 8);
     e->line = line; // retained by Create; cache owns it now
-    e->w = (float)(mw + trailing);
+    e->w = raw_w * sx;
     e->h = (float)(ascent + descent);
     e->ascent = (float)ascent;
     e->descent = (float)descent;
+    e->scale_x = sx;
     e->aw = 0;
     e->ah = 0;
     e->occupied = 1;
 
-    if (rasterize) shape_rasterize_entry(e, nsFont, str, heading_kern_pts(font_size, is_heading));
+    if (rasterize) shape_rasterize_entry(e, nsFont, str, kern);
     return e;
-}
-
-// Shape (or hit) a run. Short runs shape one piece directly; long runs
-// (>= 511 B) fan out through the chunker above so every byte stays cached
-// instead of re-shaping every frame. NULL only for empty input or an
-// over-budget long run (caller draws those via the legacy path).
-static ShapedEntry* shape_run(const char* text, int len, float font_size,
-                              int is_bold, int is_italic, int is_mono, int is_heading,
-                              int rasterize) {
-    if (!text || len <= 0) return NULL;
-    if (len >= 511) return shape_run_chunked(text, len, font_size, is_bold, is_italic, is_mono, is_heading, rasterize);
-    return shape_run_piece(text, len, font_size, is_bold, is_italic, is_mono, is_heading, rasterize);
 }
 
 // Rasterize an already-shaped entry into the atlas (idempotent).
@@ -844,9 +803,10 @@ static void shape_rasterize_entry(ShapedEntry* e, NSFont* nsFont, NSString* str,
     // Crisp masks: the baseline lands on an integer device row. A fractional
     // ascent leaves every coverage edge straddling two device rows, and that
     // softness is baked into the mask on every blit thereafter.
+    float sx = (e->scale_x > 0.0f && e->scale_x < 1.0f) ? e->scale_x : 1.0f;
     CGContextSaveGState(g_atlas_ctx);
     CGContextTranslateCTM(g_atlas_ctx, ax, roundf(ay + (float)ph - e->ascent * RASTER_SCALE));
-    CGContextScaleCTM(g_atlas_ctx, (float)RASTER_SCALE, (float)RASTER_SCALE);
+    CGContextScaleCTM(g_atlas_ctx, (float)RASTER_SCALE * sx, (float)RASTER_SCALE);
     CGContextSetTextPosition(g_atlas_ctx, 0, 0);
     CTLineDraw(wline, g_atlas_ctx);
     CGContextRestoreGState(g_atlas_ctx);
@@ -1067,6 +1027,51 @@ static void display_push(int force) {
     [self addTrackingArea:area];
 }
 
+// Coalesce contiguous same-line selection rects into a single integer-quantized
+// band per row before alpha-blending, eliminating double-blended vertical seams
+// at inter-word boundaries while keeping clipped vs unclipped parity exact.
+typedef struct {
+    int active;
+    float doc_y;
+    float x0, y0, x1, y1;
+    int has_prev_row;
+    float prev_doc_y;
+    float prev_y1;
+} SelBandState;
+
+static void sel_band_flush(CGContextRef ctx, SelBandState* s) {
+    if (!s->active) return;
+    float qx0 = floorf(s->x0);
+    float qx1 = ceilf(s->x1);
+    float qy0 = floorf(s->y0);
+    float qy1 = ceilf(s->y1);
+    if (s->has_prev_row && s->doc_y > s->prev_doc_y && qy0 <= s->prev_y1 + 8.0f) {
+        qy0 = s->prev_y1;
+    }
+    if (qy1 > qy0 && qx1 > qx0) {
+        CGContextFillRect(ctx, CGRectMake(qx0, qy0, qx1 - qx0, qy1 - qy0));
+        s->has_prev_row = 1;
+        s->prev_doc_y = s->doc_y;
+        s->prev_y1 = qy1;
+    }
+    s->active = 0;
+}
+
+static void sel_band_add(CGContextRef ctx, SelBandState* s, float doc_y, float x0, float y0, float x1, float y1) {
+    if (x1 <= x0 || y1 <= y0) return;
+    if (s->active && fabsf(doc_y - s->doc_y) < 6.0f) {
+        if (x0 < s->x0) s->x0 = x0;
+        if (x1 > s->x1) s->x1 = x1;
+        if (y0 < s->y0) s->y0 = y0;
+        if (y1 > s->y1) s->y1 = y1;
+        return;
+    }
+    sel_band_flush(ctx, s);
+    s->active = 1;
+    s->doc_y = doc_y;
+    s->x0 = x0; s->y0 = y0; s->x1 = x1; s->y1 = y1;
+}
+
 // Flowing per-line selection highlight over the rebuilt text records.
 // Shared by live drawRect and headless screenshots so --select captures
 // exercise the real painter (regression: highlight used to render as a
@@ -1075,12 +1080,13 @@ static __attribute__((noinline)) void paint_selection_highlight(CGContextRef ctx
 // Draw flowing standard text selection highlight
 if ((g_has_selection || g_select_all) && g_text_record_count > 0) {
     CGContextSetRGBFillColor(ctx, 0.22f, 0.58f, 0.98f, 0.32f);
+    SelBandState band = {0};
 
     if (g_select_all) {
         for (int q = 0; q < g_text_record_count; q++) {
             QuadTextRecord* rec = &g_text_records[q];
             float view_y = rec->doc_y - g_scroll_y;
-            CGContextFillRect(ctx, CGRectMake(rec->x, view_y, rec->w, rec->h));
+            sel_band_add(ctx, &band, rec->doc_y, rec->x, view_y, rec->x + rec->w, view_y + rec->h);
         }
     } else {
         NSPoint pt1 = g_select_start;
@@ -1229,11 +1235,7 @@ if ((g_has_selection || g_select_all) && g_text_record_count > 0) {
                     float glo = fmaxf(prev->x + prev->w, span_lo);
                     float ghi = fminf(rec->x, span_hi);
                     if (ghi > glo) {
-                        // Same quantization as the char-range fill below:
-                        // the gap bridge's fractional edges must agree
-                        // clipped vs unclipped (2026-10 gestures 5/12/13).
-                        float qglo = floorf(glo), qgy = floorf(view_y);
-                        CGContextFillRect(ctx, CGRectMake(qglo, qgy, ceilf(ghi) - qglo, ceilf(view_y + rec->h) - qgy));
+                        sel_band_add(ctx, &band, rec->doc_y, glo, view_y, ghi, view_y + rec->h);
                     }
                 }
             }
@@ -1290,19 +1292,11 @@ if ((g_has_selection || g_select_all) && g_text_record_count > 0) {
                 if (g_text_record_count < 400)
                     DBGLOG("EV hlpaint q=%d cs=%d ce=%d x=%.2f w=%.2f x1=%.2f x2=%.2f vy=%.2f h=%.2f txt=%.12s", q, c_start, c_end, rec->x, rec->w, x1, x2, view_y, rec->h, rec->text);
 #endif
-                // Quantize once here (floor/ceil outward) so the fill's
-                // fractional edges land on identical device pixels whether
-                // the pass paints clipped (incremental, damage rect) or
-                // unclipped (fresh): unclipped translucent fills blend the
-                // same fractional edge coverage differently than clipped
-                // ones, leaving 1px fringe/residue on drag-back (2026-10:
-                // gestures 5/12/13, all fractional endpoint coords). Same
-                // rule as selection_bounds_expanded's damage quantization.
-                float qx1 = floorf(x1), qy = floorf(view_y);
-                CGContextFillRect(ctx, CGRectMake(qx1, qy, ceilf(x2) - qx1, ceilf(view_y + rec->h) - qy));
+                if (x2 > x1) sel_band_add(ctx, &band, rec->doc_y, x1, view_y, x2, view_y + rec->h);
             }
         }
     }
+    sel_band_flush(ctx, &band);
 }
 }
 
@@ -1849,11 +1843,8 @@ static BOOL g_copy_label_measured = NO;
                     BOOL isHttp = [lower hasPrefix:@"http://"] || [lower hasPrefix:@"https://"];
                     if (!isHttp && g_callbacks.on_link) {
                         g_callbacks.on_link(rec->link_url, (int)strlen(rec->link_url));
-                    } else {
-                        NSURL* url = [NSURL URLWithString:urlStr];
-                        if (url) {
-                            [[NSWorkspace sharedWorkspace] openURL:url];
-                        }
+                    } else if (isHttp) {
+                        platform_open_url_external(rec->link_url, (int)strlen(rec->link_url));
                     }
                     mark_link_visited(rec->link_url);
                     break;
@@ -1929,9 +1920,11 @@ static BOOL g_copy_label_measured = NO;
 - (void)openClickedLink:(NSMenuItem *)sender {
     NSString* urlStr = sender.representedObject;
     if (urlStr) {
-        NSURL* url = [NSURL URLWithString:urlStr];
-        if (url) [[NSWorkspace sharedWorkspace] openURL:url];
-        mark_link_visited([urlStr UTF8String]);
+        const char* utf8 = [urlStr UTF8String];
+        if (utf8) {
+            platform_open_url_external(utf8, (int)strlen(utf8));
+            mark_link_visited(utf8);
+        }
     }
 }
 
@@ -3055,25 +3048,35 @@ static __attribute__((noinline)) void draw_text_legacy(CGContextRef ctx, const c
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
     CGFloat components[4] = { r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f };
     CGColorRef fontColor = CGColorCreate(colorSpace, components);
-    CTLineRef ctLine = ctline_with_font(str, nsFont, fontColor, heading_kern_pts(font_size, is_heading));
+    int is_rtl = run_has_rtl(text, len);
+    float kern = is_rtl ? 0.0f : heading_kern_pts(font_size, is_heading);
+    CTLineRef ctLine = ctline_with_font(str, nsFont, fontColor, kern);
+    float sx = 1.0f;
     float ul_w = -1.0f;
     float ul_h = 0.0f;
-    if (ctLine && do_record) {
+    if (ctLine && (do_record || is_rtl)) {
         // Uncacheable run: measure for the record. The shaped call site
         // already recorded exact dims, so it passes do_record=0 and skips
-        // these two CoreText queries on every 1x frame.
+        // these two CoreText queries on every 1x frame (RTL runs still
+        // measure once to fit overflowing glyphs inside the layout slot).
         CGFloat ascent, descent, leading;
         double measuredWidth = CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading);
         double trailing = CTLineGetTrailingWhitespaceWidth(ctLine);
-        ul_w = (float)(measuredWidth + trailing);
-        ul_h = (float)(ascent + descent);
-        record_text_quad(text, len, x, y, ul_w, ul_h,
-                         font_size, is_bold, is_italic, is_mono, is_heading, link_url, link_url_len);
+        float raw_w = (float)(measuredWidth + trailing);
+        if (is_rtl) {
+            sx = rtl_fit_scale(text, len, raw_w, font_size, is_bold, is_italic, is_mono, is_heading);
+        }
+        if (do_record) {
+            ul_w = raw_w * sx;
+            ul_h = (float)(ascent + descent);
+            record_text_quad(text, len, x, y, ul_w, ul_h,
+                             font_size, is_bold, is_italic, is_mono, is_heading, link_url, link_url_len);
+        }
     }
     if (ctLine) {
         CGContextSaveGState(ctx);
         CGContextTranslateCTM(ctx, x, y + font_size * 0.85f);
-        CGContextScaleCTM(ctx, 1.0f, -1.0f);
+        CGContextScaleCTM(ctx, sx, -1.0f);
         CGContextSetTextPosition(ctx, 0, 0);
         CTLineDraw(ctLine, ctx);
         CGContextRestoreGState(ctx);
@@ -3145,8 +3148,7 @@ void platform_set_test_bypass(int pill_direct, int shape_direct) {
 // (a==255) collapses to RGB-only identity; translucent runs keep their
 // alpha in the key.
 static inline uint32_t run_color_group(unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
-    if (a == 255) return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
-    return 0xFF000000u | ((uint32_t)(r ^ g ^ b ^ a) << 16) | ((uint32_t)a << 8) | 0x01u;
+    return ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | (uint32_t)a;
 }
 
 // Batched text-run draw (#389 GPU): consecutive same-color runs share one
@@ -3315,7 +3317,32 @@ typedef struct {
     float       last_h;
     BOOL        has_rect;
     BOOL        occupied;        // slot live (#387: fixed ring, reuse on evict)
+    uint64_t    gen;             // monotonic slot generation (guards async arrivals)
 } CachedImageRecord;
+
+typedef struct {
+    CGImageSourceRef src;
+    CGImageRef*      frames;
+    double*          frame_delays;
+    int              frame_count;
+    int              primed_frames;
+    float            natural_w;
+    float            natural_h;
+    BOOL             failed;
+} DecodedImage;
+
+static void decoded_image_free(DecodedImage* d) {
+    if (!d) return;
+    if (d->src) { CFRelease(d->src); d->src = NULL; }
+    if (d->frames) {
+        for (int i = 0; i < d->frame_count; i++)
+            if (d->frames[i]) CGImageRelease(d->frames[i]);
+        free(d->frames);
+        d->frames = NULL;
+    }
+    if (d->frame_delays) { free(d->frame_delays); d->frame_delays = NULL; }
+    d->frame_count = 0;
+}
 
 // #387 safe subset: cap live images at 12 (was 64 unbounded, never freed).
 // Decode behavior unchanged (GIF frames still decode as before — decode-on-
@@ -3325,6 +3352,7 @@ typedef struct {
 #define MAX_IMAGE_CACHE 12
 static CachedImageRecord g_image_cache[MAX_IMAGE_CACHE];
 static unsigned long g_image_use_seq = 0;
+static uint64_t g_image_gen = 1;
 
 // Release a record's retained decodes + heap arrays (idempotent). Called on
 // eviction and doc-switch; the slot itself is static storage. Also releases
@@ -3357,12 +3385,14 @@ static void image_free_record(CachedImageRecord* rec) {
     rec->url[0] = '\0';
     rec->resolved[0] = '\0';
     rec->occupied = NO;
+    rec->gen = ++g_image_gen;
 }
 
 // Drop every live image (doc-switch): bounded RSS across documents, no
 // cross-doc stale hits. In-flight arrivals land after the clear and find
-// occupied == NO, so they drop their pixels with no repaint.
+// occupied == NO or mismatched gen, so they drop their pixels with no repaint.
 static void image_cache_clear(void) {
+    ++g_image_gen;
     for (int i = 0; i < MAX_IMAGE_CACHE; i++)
         if (g_image_cache[i].occupied) image_free_record(&g_image_cache[i]);
 }
@@ -3484,8 +3514,8 @@ static NSString* resolve_image_path(NSString* pathStr) {
     return nil;
 }
 
-// Forward: vector fallback defined alongside load_image_sync below.
-static void rasterize_vector_into_record(NSString* resolvedPath, CachedImageRecord* rec);
+// Forward: vector fallback defined alongside load_image_sync_decoded below.
+static void rasterize_vector_into_decoded(NSString* resolvedPath, DecodedImage* out);
 
 // Forward: decode primer lives at end-of-file (see note there) so its
 // __text bytes don't shift the hot mid-file layout.
@@ -3493,41 +3523,57 @@ static int prime_frame_decode(CGImageRef img);
 // (decode_frame_on_demand is forward-declared once above, before first use
 // in the GIF tick.)
 
-// Decode frames from a CGImageSource into the cache record, on demand
-// (#390): frame 0 decodes now (natural size + first paint); remaining
-// frames decode lazily at display time via decode_frame_on_demand below.
-// Previously every frame decoded + primed up front, so a 44-frame GIF paid
-// 44 decodes + 44 primes at load; now load pays 1 + 1. Frame properties
-// (delays) still parse for every frame — cheap metadata, no pixel decode.
-// (Eviction/LRU ring + bounded 12-slot cache per #387 — untouched.)
-static void load_image_source_into_record(CGImageSourceRef src, CachedImageRecord* rec) {
+// Decode frames from a CGImageSource into a local DecodedImage off-main
+// (never mutates CachedImageRecord directly). Enforces pre-decode 8192px
+// bounds and 512-frame cap before allocating. Returns -1 when rejected by
+// the 8192px dimension cap (callers must fail closed and skip fallbacks).
+static int load_image_source_into_decoded(CGImageSourceRef src, DecodedImage* out) {
     size_t count = CGImageSourceGetCount(src);
-    if (count == 0) { rec->failed = YES; return; }
+    if (count == 0) { out->failed = YES; return 0; }
+
+    NSDictionary* p0 = (__bridge_transfer NSDictionary*)
+        CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+    if (p0) {
+        NSNumber* pw = p0[(id)kCGImagePropertyPixelWidth];
+        NSNumber* ph = p0[(id)kCGImagePropertyPixelHeight];
+        if ((pw && [pw integerValue] > 8192) || (ph && [ph integerValue] > 8192)) {
+            out->failed = YES;
+            return -1;
+        }
+    }
 
     // Get natural pixel size from first frame
     CGImageRef first = CGImageSourceCreateImageAtIndex(src, 0, NULL);
-    if (!first) { rec->failed = YES; return; }
-    rec->natural_w = (float)CGImageGetWidth(first);
-    rec->natural_h = (float)CGImageGetHeight(first);
+    if (!first) { out->failed = YES; return 0; }
+    size_t fw = CGImageGetWidth(first);
+    size_t fh = CGImageGetHeight(first);
+    if (fw == 0 || fh == 0 || fw > 8192 || fh > 8192) {
+        CGImageRelease(first);
+        out->failed = YES;
+        return -1;
+    }
+    out->natural_w = (float)fw;
+    out->natural_h = (float)fh;
 
 #ifdef READ_ANIMATED_GIF
-    rec->frames       = (CGImageRef*)malloc(sizeof(CGImageRef) * count);
-    rec->frame_delays = (double*)malloc(sizeof(double) * count);
-    if (!rec->frames || !rec->frame_delays) {
-        free(rec->frames); free(rec->frame_delays);
-        rec->frames = NULL; rec->frame_delays = NULL;
-        CGImageRelease(first); rec->failed = YES; return;
+    if (count > 512) count = 512;
+    out->frames       = (CGImageRef*)malloc(sizeof(CGImageRef) * count);
+    out->frame_delays = (double*)malloc(sizeof(double) * count);
+    if (!out->frames || !out->frame_delays) {
+        free(out->frames); free(out->frame_delays);
+        out->frames = NULL; out->frame_delays = NULL;
+        CGImageRelease(first); out->failed = YES; return 0;
     }
-    rec->frame_count  = (int)count;
-    rec->primed_frames = 0;
-    rec->frames[0]    = first; // already retained by Create
-    rec->primed_frames += prime_frame_decode(first);
+    out->frame_count   = (int)count;
+    out->primed_frames = 0;
+    out->frames[0]     = first; // already retained by Create
+    out->primed_frames += prime_frame_decode(first);
     // Frames past 0 stay NULL until displayed (decode_frame_on_demand).
     // Keep the source alive for on-demand decodes; NULL when the record
     // dies or the source cannot be retained (then later frames fail to
     // the still frame 0, exactly the old static behavior).
-    for (size_t i = 1; i < count; i++) rec->frames[i] = NULL;
-    rec->src = (CGImageSourceRef)CFRetain(src);
+    for (size_t i = 1; i < count; i++) out->frames[i] = NULL;
+    out->src = (CGImageSourceRef)CFRetain(src);
 
     // Extract per-frame delays (GIF {GIFDelayTime} property)
     for (size_t i = 0; i < count; i++) {
@@ -3541,19 +3587,20 @@ static void load_image_source_into_record(CGImageSourceRef src, CachedImageRecor
                 d = gifProps[(id)kCGImagePropertyGIFDelayTime];
             if (d) delay = [d doubleValue];
         }
-        rec->frame_delays[i] = delay;
+        out->frame_delays[i] = delay;
     }
 #else
     // Static ship build: first frame only. Animated GIFs render as stills:
     // no extra frame decodes, no per-frame delay property parsing.
-    rec->frames = (CGImageRef*)malloc(sizeof(CGImageRef));
-    rec->frame_delays = NULL;
-    if (!rec->frames) { CGImageRelease(first); rec->failed = YES; return; }
-    rec->frame_count = 1;
-    rec->primed_frames = 0;
-    rec->frames[0] = first; // already retained by Create
-    rec->primed_frames += prime_frame_decode(first);
+    out->frames = (CGImageRef*)malloc(sizeof(CGImageRef));
+    out->frame_delays = NULL;
+    if (!out->frames) { CGImageRelease(first); out->failed = YES; return 0; }
+    out->frame_count = 1;
+    out->primed_frames = 0;
+    out->frames[0] = first; // already retained by Create
+    out->primed_frames += prime_frame_decode(first);
 #endif
+    return 0;
 }
 
 // Display-time frame fault (#390): decode frame `idx` on first display,
@@ -3577,48 +3624,44 @@ static void decode_frame_on_demand(CachedImageRecord* rec, int idx) {
 #endif
 }
 
-// Synchronously populate a cache slot from a local file path. Remote URLs
-// never reach here: kick_image_load routes them to the async URL session,
-// so no synchronous network fetch exists anywhere on any path (#45).
-static void load_image_sync(CachedImageRecord* rec, NSString* pathStr) {
+// Synchronously decode a local file path into a temporary DecodedImage
+// off-main (never mutates CachedImageRecord). Remote URLs never reach here.
+static void load_image_sync_decoded(NSString* pathStr, DecodedImage* out) {
     // Vector-first (#390): SVG/PDF hit the AppKit rasterizer without paying
     // for a doomed ImageIO source creation + frame-0 probe first. The
-    // extension check is advisory only — rasterize_vector_into_record still
+    // extension check is advisory only — rasterize_vector_into_decoded still
     // fails closed to a placeholder for mislabeled files.
     NSString* ext = [[pathStr pathExtension] lowercaseString];
     if ([ext isEqualToString:@"svg"] || [ext isEqualToString:@"pdf"]) {
-        rasterize_vector_into_record(pathStr, rec);
-        if (rec->frame_count == 0) rec->failed = YES;
-        rec->loading = NO;
+        rasterize_vector_into_decoded(pathStr, out);
+        if (out->frame_count == 0) out->failed = YES;
         return;
     }
     CGImageSourceRef src = nil;
     NSURL* fu = [NSURL fileURLWithPath:pathStr];
     if (fu) src = CGImageSourceCreateWithURL((__bridge CFURLRef)fu, NULL);
 
+    int rc = 0;
     if (src) {
-        load_image_source_into_record(src, rec);
+        rc = load_image_source_into_decoded(src, out);
         CFRelease(src);
     }
     // Vector fallback (SVG/PDF): ImageIO cannot rasterize these
     // (CreateImageAtIndex returns NULL), but AppKit can. Rasterize once at
     // 2x (capped) and cache a single still frame; draw, sizing, and
-    // single-frame stillness work unchanged.
-    if (rec->frame_count == 0) {
-        // The ImageIO attempt above marks failed=YES when it yields zero
-        // frames (always, for SVG/PDF). The vector fallback below is
-        // decisive: clear the stale flag so a successful rasterize sticks.
-        rec->failed = NO;
-        rasterize_vector_into_record(pathStr, rec);
-        if (rec->frame_count == 0) rec->failed = YES;
+    // single-frame stillness work unchanged. Skip fallback if rejected by
+    // the 8192px raster dimension cap (rc < 0).
+    if (rc >= 0 && out->frame_count == 0) {
+        out->failed = NO;
+        rasterize_vector_into_decoded(pathStr, out);
+        if (out->frame_count == 0) out->failed = YES;
     }
-    rec->loading = NO;
 }
 
 // Rasterize a vector image (SVG/PDF) via AppKit into a single cached frame.
 // Natural size stays in points (layout fits it like any raster); the cached
 // frame is 2x for Retina-crisp downscale draws.
-static void rasterize_vector_into_record(NSString* resolvedPath, CachedImageRecord* rec) {
+static void rasterize_vector_into_decoded(NSString* resolvedPath, DecodedImage* out) {
     NSImage* ni = [[NSImage alloc] initWithContentsOfFile:resolvedPath];
     if (!ni || ![ni isValid]) return;
     NSSize pts = [ni size];
@@ -3633,21 +3676,20 @@ static void rasterize_vector_into_record(NSString* resolvedPath, CachedImageReco
     NSRect proposed = NSMakeRect(0, 0, rs.width, rs.height);
     CGImageRef cg = [ni CGImageForProposedRect:&proposed context:nil hints:nil];
     if (!cg || CGImageGetWidth(cg) < 1 || CGImageGetHeight(cg) < 1) return;
-    rec->frames = malloc(sizeof(CGImageRef));
-    rec->frame_delays = malloc(sizeof(double));
-    if (!rec->frames || !rec->frame_delays) {
-        free(rec->frames); free(rec->frame_delays);
-        rec->frames = NULL; rec->frame_delays = NULL;
+    out->frames = malloc(sizeof(CGImageRef));
+    out->frame_delays = malloc(sizeof(double));
+    if (!out->frames || !out->frame_delays) {
+        free(out->frames); free(out->frame_delays);
+        out->frames = NULL; out->frame_delays = NULL;
         return;
     }
-    rec->frames[0] = CGImageRetain(cg);
-    rec->frame_delays[0] = 0.0;
-    rec->frame_count = 1;
+    out->frames[0] = CGImageRetain(cg);
+    out->frame_delays[0] = 0.0;
+    out->frame_count = 1;
     // CGImageForProposedRect rasterizes eagerly: pixels are already warm.
-    rec->primed_frames = 1;
-    rec->cur_frame = 0;
-    rec->natural_w = (float)pts.width;
-    rec->natural_h = (float)pts.height;
+    out->primed_frames = 1;
+    out->natural_w = (float)pts.width;
+    out->natural_h = (float)pts.height;
 }
 
 // Startup economy: image decodes are dispatched only once g_images_armed
@@ -3677,8 +3719,7 @@ void platform_arm_images(void) {
         NSString* resolved = nil;
         if (rec->resolved[0] != '\0') {
             resolved = [[NSString alloc] initWithUTF8String:rec->resolved];
-            if (resolved &&
-                ![resolved hasPrefix:@"http://"] && ![resolved hasPrefix:@"https://"] &&
+            if (resolved && !image_url_is_remote(resolved) &&
                 ![[NSFileManager defaultManager] fileExistsAtPath:resolved]) {
                 resolved = nil;
             }
@@ -3762,44 +3803,67 @@ static void image_load_completed(CachedImageRecord* rec) {
 #endif
 }
 
-static void kick_image_load(CachedImageRecord* rec, NSString* resolved) {
-    // Remote images (#45): async system URL session — never blocks first
-    // paint, scroll, or layout. The completion decodes off-main and lands
-    // through the same image_load_completed arrival as local files, so a
-    // broken/blocked load degrades to the identical muted placeholder.
-    // Caps (#390, mirror of remote_policy.zig): MAX_IMAGE_BYTES via the
-    // delegate's didReceiveResponse cancel + byte counter, 8 s timeouts,
-    // max 3 redirects — enforced in image_session/delegate below.
-    if (image_url_is_remote(resolved)) {
-        NSURL* u = [NSURL URLWithString:resolved];
-        if (!u) { rec->failed = YES; rec->loading = NO; image_load_completed(rec); return; }
-        [[image_session() dataTaskWithURL:u completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
-            (void)resp;
-            if (data && !err) {
-                CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-                if (src) {
-                    load_image_source_into_record(src, rec);
-                    CFRelease(src);
-                }
-            }
-            // No vector fallback for remote bytes (AppKit needs a file for
-            // SVG/PDF): undecodable remotes fail into the placeholder.
-            if (rec->frame_count == 0) rec->failed = YES;
-            rec->loading = NO;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                image_load_completed(rec);
-            });
-        }] resume];
+// Commit a background-decoded image onto its cache record on the main thread.
+// If the slot was evicted, cleared, or reused (gen mismatch), frees the
+// temporary DecodedImage cleanly with zero mutation and zero repaint.
+static void image_commit_decoded(CachedImageRecord* rec, uint64_t expected_gen, DecodedImage* d) {
+    if (!rec || !rec->occupied || rec->gen != expected_gen) {
+        decoded_image_free(d);
         return;
     }
-    // Capture for block. The copy pins the path across eviction/doc-switch;
-    // arrivals that find occupied == NO drop their pixels (no stale
-    // write-back — see image_load_completed).
+    if (rec->src) { CFRelease(rec->src); rec->src = NULL; }
+    if (rec->frames) {
+        for (int i = 0; i < rec->frame_count; i++)
+            if (rec->frames[i]) CGImageRelease(rec->frames[i]);
+        free(rec->frames);
+        rec->frames = NULL;
+    }
+    if (rec->frame_delays) { free(rec->frame_delays); rec->frame_delays = NULL; }
+    rec->src           = d->src;           d->src = NULL;
+    rec->frames        = d->frames;        d->frames = NULL;
+    rec->frame_delays  = d->frame_delays;  d->frame_delays = NULL;
+    rec->frame_count   = d->frame_count;   d->frame_count = 0;
+    rec->primed_frames = d->primed_frames;
+    rec->cur_frame     = 0;
+    rec->natural_w     = d->natural_w;
+    rec->natural_h     = d->natural_h;
+    rec->failed        = (d->failed || rec->frame_count == 0) ? YES : NO;
+    rec->loading       = NO;
+    image_load_completed(rec);
+}
+
+static void kick_image_load(CachedImageRecord* rec, NSString* resolved) {
+    // Remote images (#45): async delegate-driven URL session — enforces
+    // HTTPS-only, no embedded credentials, READ_REMOTE_MAX_BYTES, 8 s
+    // timeouts, and max 3 redirects. Never blocks first paint, scroll, or
+    // layout; decodes off-main and commits via image_commit_decoded.
+    uint64_t my_gen = rec->gen;
+    if (image_url_is_remote(resolved)) {
+        NSURL* u = [NSURL URLWithString:resolved];
+        if (!u || ![[u.scheme lowercaseString] isEqualToString:@"https"] ||
+            u.user != nil || u.password != nil) {
+            rec->failed = YES; rec->loading = NO;
+            image_load_completed(rec);
+            return;
+        }
+        int slot = (int)(rec - g_image_cache);
+        if (slot < 0 || slot >= MAX_IMAGE_CACHE) {
+            rec->failed = YES; rec->loading = NO;
+            image_load_completed(rec);
+            return;
+        }
+        image_fetch_start(slot, my_gen, u);
+        return;
+    }
+    // Capture path + generation for off-main decode; rec is never mutated
+    // off-main and stale arrivals drop their DecodedImage on main.
     NSString* resolvedCopy = [resolved copy];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        load_image_sync(rec, resolvedCopy);
+        DecodedImage out = {0};
+        load_image_sync_decoded(resolvedCopy, &out);
         dispatch_async(dispatch_get_main_queue(), ^{
-            image_load_completed(rec);
+            DecodedImage d = out;
+            image_commit_decoded(rec, my_gen, &d);
         });
     });
 }
@@ -3827,8 +3891,7 @@ static NSString* image_path_for_record(CachedImageRecord* rec, const char* url, 
                                                encoding:NSUTF8StringEncoding];
     if (!pathStr) return nil;
     NSString* resolved = resolve_image_path(pathStr);
-    if (resolved && resolved != pathStr &&
-        ![resolved hasPrefix:@"http://"] && ![resolved hasPrefix:@"https://"]) {
+    if (resolved && resolved != pathStr && !image_url_is_remote(resolved)) {
         const char* rp = [resolved UTF8String];
         if (rp) {
             size_t n = strlen(rp);
@@ -3868,6 +3931,7 @@ static CachedImageRecord* get_or_load_image_record(const char* url, int url_len)
         image_free_record(rec);
     }
     memset(rec, 0, sizeof(*rec));
+    rec->gen = ++g_image_gen;
     memcpy(rec->url, url, url_len);
     rec->url[url_len] = '\0';
     rec->loading = YES;
@@ -4535,13 +4599,21 @@ void platform_open_url_external(const char* url, int url_len) {
     NSString* urlStr = [[NSString alloc] initWithBytes:url
         length:(NSUInteger)url_len encoding:NSUTF8StringEncoding];
     if (!urlStr) return;
+    NSString* lower = [urlStr lowercaseString];
+    if (![lower hasPrefix:@"http://"] &&
+        ![lower hasPrefix:@"https://"] &&
+        ![lower hasPrefix:@"mailto:"]) {
+        return;
+    }
     NSURL* nsurl = [NSURL URLWithString:urlStr];
     if (nsurl) [[NSWorkspace sharedWorkspace] openURL:nsurl];
 }
 // Image completeness (#45): helpers kept at end-of-file per the SIZE NOTE
 // (see prime_frame_decode above).
 static int image_url_is_remote(NSString* s) {
-    return ([s hasPrefix:@"http://"] || [s hasPrefix:@"https://"]) ? 1 : 0;
+    if (!s) return 0;
+    return ([s rangeOfString:@"https://" options:NSCaseInsensitiveSearch | NSAnchoredSearch].location != NSNotFound ||
+            [s rangeOfString:@"http://" options:NSCaseInsensitiveSearch | NSAnchoredSearch].location != NSNotFound) ? 1 : 0;
 }
 
 // Shared remote-fetch session: ephemeral (no disk persistence), NO shared
@@ -4552,37 +4624,20 @@ static int image_url_is_remote(NSString* s) {
 // (3) and MAX_IMAGE_BYTES (8 MiB) are enforced by the delegate below.
 #define READ_REMOTE_MAX_BYTES (8 * 1024 * 1024)
 #define READ_REMOTE_MAX_REDIRECTS 3
-// Fetch delegate (#390): enforces what dataTaskWithURL:completionHandler:
-// cannot — (1) cancel over-budget bodies in didReceiveResponse via
-// expectedContentLength, (2) accumulate a byte counter in didReceiveData
-// and cancel past MAX_IMAGE_BYTES (unbounded NSData otherwise), (3) cap
-// redirects at 3. Completion blocks still receive (nil-data, cancelled)
-// for over-budget loads and fail into the placeholder.
+// Delegate-driven fetch (#390): dataTaskWithURL: (no completionHandler) so
+// NSURLSessionDataDelegate callbacks actually fire. Per-slot tables are
+// touched exclusively on image_session().delegateQueue (serial max-1), so
+// no locks are needed.
 @interface ImageFetchDelegate : NSObject <NSURLSessionDataDelegate>
 @end
-// Per-task counters without NSDictionary (no heap churn per byte batch):
-// tasks are few (bounded by the 64-slot image cache), so a small static
-// ring suffices. Past 16 CONCURRENT fetches two live tasks may share a
-// slot: byte counts merge and the sharers may cancel early — fail-safe
-// (a placeholder, never an unbounded buffer). Stale slots age out on reuse.
-#define FETCH_TRACK_MAX 16
-static NSURLSessionTask* fetch_task[FETCH_TRACK_MAX] = { nil };
-static long long fetch_bytes[FETCH_TRACK_MAX] = { 0 };
-static int fetch_redirects[FETCH_TRACK_MAX] = { 0 };
-static int fetch_track_pos = 0;
-static int fetch_track_slot(NSURLSessionTask* task) {
-    for (int i = 0; i < FETCH_TRACK_MAX; i++)
+static NSURLSessionTask* fetch_task[MAX_IMAGE_CACHE] = { nil };
+static NSMutableData*    fetch_buf[MAX_IMAGE_CACHE]  = { nil };
+static uint64_t          fetch_gen[MAX_IMAGE_CACHE]  = { 0 };
+static int               fetch_redirects[MAX_IMAGE_CACHE] = { 0 };
+static int fetch_slot_for_task(NSURLSessionTask* task) {
+    for (int i = 0; i < MAX_IMAGE_CACHE; i++)
         if (fetch_task[i] == task) return i;
-    int slot = fetch_track_pos;
-    fetch_track_pos = (fetch_track_pos + 1) % FETCH_TRACK_MAX;
-    fetch_task[slot] = task;
-    fetch_bytes[slot] = 0;
-    fetch_redirects[slot] = 0;
-    return slot;
-}
-static void fetch_track_drop(NSURLSessionTask* task) {
-    for (int i = 0; i < FETCH_TRACK_MAX; i++)
-        if (fetch_task[i] == task) { fetch_task[i] = nil; fetch_bytes[i] = 0; fetch_redirects[i] = 0; }
+    return -1;
 }
 static NSURLSession* image_session(void) {
     static NSURLSession* s = nil;
@@ -4605,11 +4660,31 @@ static NSURLSession* image_session(void) {
     });
     return s;
 }
+static void image_fetch_start(int slot, uint64_t gen, NSURL* u) {
+    NSURLSession* s = image_session();
+    NSURLSessionDataTask* task = [s dataTaskWithURL:u];
+    [s.delegateQueue addOperationWithBlock:^{
+        if (fetch_task[slot]) {
+            [fetch_task[slot] cancel];
+            fetch_task[slot] = nil;
+        }
+        fetch_task[slot] = task;
+        fetch_buf[slot] = [[NSMutableData alloc] init];
+        fetch_gen[slot] = gen;
+        fetch_redirects[slot] = 0;
+        [task resume];
+    }];
+}
 @implementation ImageFetchDelegate
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
         didReceiveResponse:(NSURLResponse *)response
         completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     (void)session;
+    int slot = fetch_slot_for_task(task);
+    if (slot < 0) {
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
     long long expected = [response expectedContentLength];
     if (expected > READ_REMOTE_MAX_BYTES) {
         completionHandler(NSURLSessionResponseCancel);
@@ -4620,17 +4695,29 @@ static NSURLSession* image_session(void) {
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
         didReceiveData:(NSData *)data {
     (void)session;
-    int slot = fetch_track_slot(task);
-    fetch_bytes[slot] += (long long)[data length];
-    if (fetch_bytes[slot] > READ_REMOTE_MAX_BYTES) [task cancel];
+    int slot = fetch_slot_for_task(task);
+    if (slot < 0 || !fetch_buf[slot]) { [task cancel]; return; }
+    NSUInteger cur = [fetch_buf[slot] length];
+    NSUInteger add = [data length];
+    if (add > (NSUInteger)READ_REMOTE_MAX_BYTES || cur > (NSUInteger)READ_REMOTE_MAX_BYTES - add) {
+        fetch_buf[slot] = nil;
+        [task cancel];
+        return;
+    }
+    [fetch_buf[slot] appendData:data];
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
         willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
         completionHandler:(void (^)(NSURLRequest *))completionHandler {
     (void)session; (void)response;
-    int slot = fetch_track_slot(task);
-    if (fetch_redirects[slot] >= READ_REMOTE_MAX_REDIRECTS) {
+    if (![[request.URL.scheme lowercaseString] isEqualToString:@"https"] ||
+        request.URL.user != nil || request.URL.password != nil) {
+        completionHandler(nil);
+        return;
+    }
+    int slot = fetch_slot_for_task(task);
+    if (slot < 0 || fetch_redirects[slot] >= READ_REMOTE_MAX_REDIRECTS) {
         completionHandler(nil);
         return;
     }
@@ -4639,8 +4726,37 @@ static NSURLSession* image_session(void) {
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
         didCompleteWithError:(NSError *)error {
-    (void)session; (void)error;
-    fetch_track_drop(task);
+    (void)session;
+    int slot = fetch_slot_for_task(task);
+    if (slot < 0) return;
+    NSData* data = fetch_buf[slot];
+    uint64_t my_gen = fetch_gen[slot];
+    fetch_task[slot] = nil;
+    fetch_buf[slot] = nil;
+    fetch_gen[slot] = 0;
+    fetch_redirects[slot] = 0;
+    CachedImageRecord* rec = &g_image_cache[slot];
+    if (error || !data || [data length] == 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DecodedImage empty = {0};
+            empty.failed = YES;
+            image_commit_decoded(rec, my_gen, &empty);
+        });
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        DecodedImage out = {0};
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (src) {
+            load_image_source_into_decoded(src, &out);
+            CFRelease(src);
+        }
+        if (out.frame_count == 0) out.failed = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DecodedImage d = out;
+            image_commit_decoded(rec, my_gen, &d);
+        });
+    });
 }
 @end
 
@@ -4906,6 +5022,12 @@ int platform_test_outline_build(void) {
     int rows = outline_rebuild(@"");
     g_outline_count = 0;
     return rows == 2 ? 1 : 0;
+}
+// RTL run-face probe (issue #50 follow-up): CoreText cascades, so
+// Hebrew/Arabic runs never need substitution — always 0. Headless-safe.
+int platform_test_bidi_face(const char* text, int text_len, int is_mono, int is_heading) {
+    (void)text; (void)text_len; (void)is_mono; (void)is_heading;
+    return 0;
 }
 #endif
 
@@ -5279,11 +5401,78 @@ static NSFont* diet_body_font(float size, int is_bold, int is_italic) {
     NSFontTraitMask traits = 0;
     if (is_bold) traits |= NSBoldFontMask;
     if (is_italic) traits |= NSItalicFontMask;
-    NSFont* f = diet_traits_font(@"IBM Plex Serif", traits, size, is_bold ? 9 : 5);
-    if (f) return f;
+    // Only Regular/Bold/Italic ship for IBM Plex Serif (no BoldItalic TTF),
+    // so skip IBM Plex Serif for bold+italic — otherwise diet_traits_font
+    // falls back to upright Regular/Bold instead of resolving Georgia-BoldItalic.
+    if (!(is_bold && is_italic)) {
+        NSFont* f = diet_traits_font(@"IBM Plex Serif", traits, size, is_bold ? 9 : 5);
+        if (f) return f;
+    }
     // Legacy serif rung (was four Georgia PostScript literals): the
     // family+traits form resolves Bold/Italic/BoldItalic the same way.
-    return diet_traits_font(@"Georgia", traits, size, is_bold ? 9 : 5);
+    NSFont* g = diet_traits_font(@"Georgia", traits, size, is_bold ? 9 : 5);
+    if (g) return g;
+    if (is_bold && is_italic) {
+        return [NSFont fontWithName:@"IBMPlexSerif-Bold" size:size];
+    }
+    return nil;
+}
+
+// Detect Hebrew/Arabic RTL codepoints (mirrors src/core/bidi.zig ranges).
+// Kept at EOF per SIZE NOTE.
+static int run_has_rtl(const char* text, int len) {
+    for (int i = 0; i < len; ) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x80) { i++; continue; }
+        unsigned int cp = 0;
+        int adv = 1;
+        if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+            cp = ((unsigned int)(c & 0x1F) << 6) | ((unsigned char)text[i + 1] & 0x3F);
+            adv = 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+            cp = ((unsigned int)(c & 0x0F) << 12) |
+                 (((unsigned int)(unsigned char)text[i + 1] & 0x3F) << 6) |
+                 ((unsigned char)text[i + 2] & 0x3F);
+            adv = 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+            adv = 4;
+        }
+        if ((cp >= 0x0590 && cp <= 0x05FF) ||
+            (cp >= 0x0600 && cp <= 0x08FF) ||
+            (cp >= 0xFB1D && cp <= 0xFDFD) ||
+            (cp >= 0xFE70 && cp <= 0xFEFC)) return 1;
+        i += adv;
+    }
+    return 0;
+}
+
+// Horizontal fit factor (<= 1.0) so RTL fallback faces (Arial Hebrew, Geeza Pro)
+// never overflow the word slot allocated by viewport.zig:measureTextEx and
+// collapse inter-word spaces or collide with adjacent words.
+static float rtl_fit_scale(const char* text, int len, float raw_w, float font_size,
+                           int is_bold, int is_italic, int is_mono, int is_heading) {
+    if (raw_w <= 0.0f || font_size <= 0.0f) return 1.0f;
+    float budget;
+    if (is_mono) {
+        budget = (float)len * font_size * 0.60f;
+    } else {
+        float non_ascii = is_heading ? 0.239f : (is_italic && !is_bold ? 0.212f : 0.232f);
+        float space_em  = is_heading ? 0.220f : non_ascii;
+        float sum = 0.0f;
+        for (int i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)text[i];
+            if (c >= 0x80) sum += non_ascii;
+            else if (c == ' ') sum += space_em;
+            else if (c == '.' || c == ',' || c == ':' || c == ';' || c == '!' || c == '\'') sum += 0.268f;
+            else sum += 0.500f;
+        }
+        budget = sum * font_size;
+    }
+    if (budget > 0.0f && raw_w > budget) {
+        float sx = budget / raw_w;
+        return sx < 0.50f ? 0.50f : sx;
+    }
+    return 1.0f;
 }
 
 static NSFont* diet_heading_font(float size, int is_bold) {

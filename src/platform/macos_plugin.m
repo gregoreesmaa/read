@@ -11,6 +11,7 @@
 #include <time.h> // start stamp for the mtime check
 #include <unistd.h> // access/unlink/write(2) diagnostics (no fprintf/stdio)
 #include <fcntl.h> // O_WRONLY for the quiet-spawn redirections
+#include <signal.h> // kill/SIGKILL for hung child timeout
 #include <string.h> // strcmp/strlen/strchr/memcpy
 #include <crt_externs.h> // _NSGetEnviron: children inherit our environment
 #include <sys/types.h> // pid_t
@@ -31,10 +32,18 @@
 // Failures append to stderr; nothing here ever dialogs, crashes,
 // invalidates, or touches Viewport/cache state — arrival wiring is Task 5.
 #define PLUGIN_MAX_INFLIGHT 8
+#define PLUGIN_TIMEOUT_S 30
 static pid_t plugin_pid[PLUGIN_MAX_INFLIGHT] = { 0 };
 static time_t plugin_start[PLUGIN_MAX_INFLIGHT] = { 0 };
+static time_t plugin_mono[PLUGIN_MAX_INFLIGHT] = { 0 };
 static char plugin_src[PLUGIN_MAX_INFLIGHT][512];
 static char plugin_out[PLUGIN_MAX_INFLIGHT][512];
+
+static time_t plugin_mono_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
 
 // Per-job outcome history for Task 5: the reap frees the slot, so the
 // exit-status dimension would be unrecoverable from the drain count
@@ -56,8 +65,14 @@ static void plugin_copy512(char dst[512], const char* src) {
     dst[n] = '\0';
 }
 static void plugin_hist_record(const char* outfile, int ok) {
+    for (int i = 0; i < PLUGIN_HIST; i++) {
+        if (strcmp(plugin_hist_out[i], outfile) == 0) {
+            plugin_hist_ok[i] = (char)ok;
+            return;
+        }
+    }
     plugin_copy512(plugin_hist_out[plugin_hist_pos], outfile);
-    plugin_hist_ok[plugin_hist_pos] = ok;
+    plugin_hist_ok[plugin_hist_pos] = (char)ok;
     plugin_hist_pos = (plugin_hist_pos + 1) % PLUGIN_HIST;
 }
 // Outcome query for Task 5: 1 clean render (exit 0 + outfile validated),
@@ -65,9 +80,11 @@ static void plugin_hist_record(const char* outfile, int ok) {
 // -1 no record (never launched or evicted from the ring).
 int pluginOutcomeFor(const char* outfile) {
     if (!outfile || !*outfile) return -1;
-    for (int i = 0; i < PLUGIN_HIST; i++)
+    for (int k = 1; k <= PLUGIN_HIST; k++) {
+        int i = (plugin_hist_pos - k + PLUGIN_HIST) % PLUGIN_HIST;
         if (strcmp(plugin_hist_out[i], outfile) == 0)
             return plugin_hist_ok[i];
+    }
     return -1;
 }
 
@@ -77,6 +94,7 @@ int pluginOutcomeFor(const char* outfile) {
 static int plugin_spawnq(const char* file, char* const argv[], pid_t* pid) {
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     for (int fd = 1; fd <= 2; fd++)
         posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_WRONLY, 0);
     int rc = posix_spawnp(pid, file, &actions, NULL, argv, *_NSGetEnviron());
@@ -119,8 +137,11 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
     }
     plugin_pid[slot] = pid;
     plugin_start[slot] = start;
+    plugin_mono[slot] = plugin_mono_s();
     plugin_copy512(plugin_src[slot], srcfile);
     plugin_copy512(plugin_out[slot], outfile);
+    for (int k = 0; k < PLUGIN_HIST; k++)
+        if (strcmp(plugin_hist_out[k], outfile) == 0) plugin_hist_out[k][0] = '\0';
     return 1;
 }
 
@@ -133,10 +154,19 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
 // drained. Touches no Viewport/cache/UI state.
 int pollPluginCompletions(void) {
     int drained = 0;
+    time_t now = plugin_mono_s();
     for (int i = 0; i < PLUGIN_MAX_INFLIGHT; i++) {
         if (plugin_pid[i] <= 0) continue;
         int status = 0;
         pid_t pid = waitpid(plugin_pid[i], &status, WNOHANG);
+        if (pid == 0) {
+            if (now - plugin_mono[i] >= PLUGIN_TIMEOUT_S) {
+                kill(plugin_pid[i], SIGKILL);
+                pid = waitpid(plugin_pid[i], &status, 0);
+            } else {
+                continue;
+            }
+        }
         if (pid <= 0) continue;
         struct stat st;
         int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 &&

@@ -817,8 +817,8 @@ pub fn matchRuns(runs: []DelimRun, n: usize, pairs: []EmPair) usize {
                 const either_both = (runs[ci].can_open and runs[ci].can_close) or
                     (runs[oi].can_open and runs[oi].can_close);
                 if (either_both) {
-                    const s = @as(u32, runs[oi].open_rem) + runs[ci].close_rem;
-                    if (s % 3 == 0 and !((runs[oi].open_rem % 3 == 0) and (runs[ci].close_rem % 3 == 0))) {
+                    const s = @as(u32, runs[oi].len) + runs[ci].len;
+                    if (s % 3 == 0 and !((runs[oi].len % 3 == 0) and (runs[ci].len % 3 == 0))) {
                         continue; // odd-rule violation: try an earlier opener
                     }
                 }
@@ -1423,18 +1423,22 @@ pub fn parseInlinesWithDefs(
     // Link intervals first: pairs never cross formed brackets, and
     // autolink interiors hold no runs. The presence gate keeps prose
     // lines (no brackets/angles) on the single-scan fast path.
-    var seg_buf: [MAX_LINK_SEGS]LinkSeg = undefined;
-    const n_segs = if (std.mem.indexOfAny(u8, line, "[!<") != null)
-        linkIntervals(line, defs, seg_buf[0..])
-    else
-        0;
     // Formed links/images/autolinks from the shared scan, ordered by
-    // opener; the main loop consumes them positionally.
+    // opener; the main loop consumes them positionally, and their
+    // intervals fence delimiter matching.
     var match_buf: [MAX_LINK_SEGS]LinkMatch = undefined;
     const n_matches = if (std.mem.indexOfAny(u8, line, "[!<") != null)
         collectLinkMatches(line, defs, match_buf[0..])
     else
         0;
+    var seg_buf: [MAX_LINK_SEGS]LinkSeg = undefined;
+    for (match_buf[0..n_matches], 0..) |mt, idx| {
+        seg_buf[idx] = if (mt.autolink)
+            .{ .start = mt.open, .end = mt.end, .angle = true }
+        else
+            .{ .start = mt.open, .end = mt.text_end + 1, .angle = false };
+    }
+    const n_segs = n_matches;
     var match_cursor: usize = 0;
     // Math islands join the crossing mask as non-link segments: emphasis
     // pairs never straddle an island boundary, and pairs fully inside an
@@ -2319,7 +2323,7 @@ pub fn entityLengthAt(line: []const u8, i: usize) usize {
     if (i >= line.len or line[i] != '&') return 0;
     const semi = simd.findByte(line, i + 1, ';') orelse return 0;
     if (semi - (i + 1) == 0 or semi - (i + 1) > 32) return 0;
-    var tmp: [4]u8 = undefined;
+    var tmp: [8]u8 = undefined;
     const n = decodeEntityAfterAmp(line[i + 1 ..], tmp[0..]);
     if (n == 0) return 0;
     return semi - i + 1;
@@ -2662,4 +2666,12 @@ test "math: display islands, escapes, code wins, crossing pairs die" {
         }
     }
     try std.testing.expect(saw_math);
+}
+
+test "entityLengthAt: decodes 5-byte multi-codepoint entity &ngE;" {
+    const s = "a&ngE;b";
+    try std.testing.expectEqual(@as(usize, 5), entityLengthAt(s, 1));
+    var out: [8]u8 = undefined;
+    const n = decodeEntityAfterAmp(s[2..], &out);
+    try std.testing.expectEqual(@as(usize, 5), n);
 }
