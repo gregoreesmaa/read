@@ -1431,11 +1431,15 @@ fn onScroll(delta_x: f32, delta_y: f32, hovered_block_id: c_int, precise: c_int,
     }
     if (locked.dx != 0.0 and hovered_block_id >= 0 and hovered_block_id < MAX_SCROLLABLE_BLOCKS) {
         const id: usize = @intCast(hovered_block_id);
+        const prev_x = g_app.block_scroll_x[id];
         g_app.block_scroll_x[id] = std.math.clamp(
             g_app.block_scroll_x[id] - locked.dx,
             0.0,
             g_app.block_max_scroll_x[id],
         );
+        if (g_app.block_scroll_x[id] != prev_x) {
+            invalidateScrollCache();
+        }
     }
 }
 
@@ -4637,7 +4641,7 @@ test "open file: extension gate, overlay row, bad path keeps doc (#43)" {
         try t.expectEqual(@as(c_int, 0), bridge.platform_test_markdown_ext("", 0));
         var listed = false;
         for (help_overlay.BINDINGS) |b| {
-            if (b.key == null and std.mem.eql(u8, b.label, "Cmd+O")) listed = true;
+            if (b.key == null and std.mem.eql(u8, b.label, help_overlay.mod ++ "O")) listed = true;
         }
         try t.expect(listed);
         const before_bytes = g_app.bytes;
@@ -4849,7 +4853,7 @@ test "find: query, cycle, close state machine (#42)" {
         try t.expectEqual(@as(usize, 3), g_find_count);
         var listed = false;
         for (help_overlay.BINDINGS) |b| {
-            if (b.key == null and std.mem.eql(u8, b.label, "Cmd+F")) listed = true;
+            if (b.key == null and std.mem.eql(u8, b.label, help_overlay.mod ++ "F")) listed = true;
         }
         try t.expect(listed);
         onFindClosed();

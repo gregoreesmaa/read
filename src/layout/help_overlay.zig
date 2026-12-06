@@ -37,6 +37,8 @@ pub const KEY_HELP: c_int = '?';
 pub const KEY_ESC: c_int = 27;
 pub const KEY_IMAGES: c_int = 'i';
 
+pub const mod = if (@import("builtin").os.tag.isDarwin()) "Cmd+" else "Ctrl+";
+
 pub const BINDINGS: []const Binding = &.{
     .{ .key = 'j', .label = "j", .desc = "Scroll down (40px)", .action = .scroll_down },
     .{ .key = 'k', .label = "k", .desc = "Scroll up (40px)", .action = .scroll_up },
@@ -48,10 +50,10 @@ pub const BINDINGS: []const Binding = &.{
     .{ .key = '?', .label = "?", .desc = "Toggle this cheat sheet", .action = .toggle_help },
     .{ .key = 27, .label = "Esc", .desc = "Dismiss cheat sheet", .action = .dismiss_help },
     .{ .key = 'q', .label = "q", .desc = "Quit", .action = .quit },
-    .{ .key = null, .label = "Cmd+C", .desc = "Copy selection to clipboard", .action = .native },
-    .{ .key = null, .label = "Cmd+A", .desc = "Select all text in document", .action = .native },
-    .{ .key = null, .label = "Cmd+O", .desc = "Open file…", .action = .native },
-    .{ .key = null, .label = "Cmd+F", .desc = "Find in document", .action = .native },
+    .{ .key = null, .label = mod ++ "C", .desc = "Copy selection to clipboard", .action = .native },
+    .{ .key = null, .label = mod ++ "A", .desc = "Select all text in document", .action = .native },
+    .{ .key = null, .label = mod ++ "O", .desc = "Open file…", .action = .native },
+    .{ .key = null, .label = mod ++ "F", .desc = "Find in document", .action = .native },
 };
 
 /// Table lookup for the key handler. Null when the key has no binding.
@@ -204,8 +206,8 @@ test "help overlay: table covers every documented binding exactly once" {
     var found_copy = false;
     var found_all = false;
     for (BINDINGS) |b| {
-        if (std.mem.eql(u8, b.label, "Cmd+C")) found_copy = true;
-        if (std.mem.eql(u8, b.label, "Cmd+A")) found_all = true;
+        if (std.mem.eql(u8, b.label, mod ++ "C")) found_copy = true;
+        if (std.mem.eql(u8, b.label, mod ++ "A")) found_all = true;
     }
     try std.testing.expect(found_copy and found_all);
 }

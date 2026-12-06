@@ -76,7 +76,7 @@
 #endif
 
 typedef struct {
-    void (*on_scroll)(float delta_x, float delta_y, int hovered_block_id, int precise);
+    void (*on_scroll)(float delta_x, float delta_y, int hovered_block_id, int precise, double event_ms);
     void (*on_resize)(int width, int height);
     void (*on_key)(int key_code, int hovered_block_id);
     void (*on_draw)(int width, int height);
@@ -310,6 +310,7 @@ static int utf8_path_to_wide(const char* src, int srclen, WCHAR* dst, int dst_ca
 // ---------------------------------------------------------------------------
 static HANDLE g_memfonts[8];
 static int g_memfont_count = 0;
+static int g_mono_font_loaded = 0;
 // Resolve a bundled font file: exe-relative first (installed layout:
 // <prefix>\bin\read.exe + <prefix>\share\read\fonts, dev layout
 // zig-out\bin\read.exe -> ..\..\assets\fonts), then CWD-relative (tests
@@ -381,8 +382,10 @@ static void register_app_fonts(void) {
             if (buf && fread(buf, 1, (size_t)n, f) == (size_t)n) {
                 DWORD nfonts = 0;
                 HANDLE h = AddFontMemResourceEx(buf, (DWORD)n, NULL, &nfonts);
-                if (h && g_memfont_count < 8) g_memfonts[g_memfont_count++] = h;
-                else free(buf);
+                if (h && g_memfont_count < 8) {
+                    g_memfonts[g_memfont_count++] = h;
+                    if (strcmp(names[i], "JetBrainsMono.ttf") == 0) g_mono_font_loaded = 1;
+                } else free(buf);
                 // NOTE: the buffer stays owned by the font resource for the
                 // process lifetime (matches CTFontManager process scope).
             } else free(buf);
@@ -472,15 +475,18 @@ static HFONT font_for_run_ex(float font_size, int is_bold, int is_italic, int is
     if (g_font_cache && c_size == font_size && c_b == is_bold && c_i == is_italic &&
         c_m == is_mono && c_h == is_heading && c_d == bidi) return g_font_cache;
     if (g_font_cache) { DeleteObject(g_font_cache); g_font_cache = NULL; }
-    int px = (int)floorf(font_size);
+    int px = (int)floorf(font_size + 0.5f);
     if (px < 1) px = 1;
-    const WCHAR* faces[2] = { bidi ? face_bidi(is_mono) : face_for_style(is_bold, is_italic, is_mono, is_heading),
-                              face_fallback(is_mono, is_heading) };
+    const WCHAR* primary = bidi ? face_bidi(is_mono)
+        : (is_mono && !g_mono_font_loaded) ? face_fallback(1, 0)
+        : face_for_style(is_bold, is_italic, is_mono, is_heading);
+    const WCHAR* faces[2] = { primary, face_fallback(is_mono, is_heading) };
+    DWORD pitch_family = is_mono ? (FIXED_PITCH | FF_MODERN) : (DEFAULT_PITCH | FF_DONTCARE);
     for (int k = 0; k < 2; k++) {
         g_font_cache = CreateFontW(-px, 0, 0, 0, face_weight(is_bold, is_heading),
             is_italic ? TRUE : FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE, faces[k]);
+            pitch_family, faces[k]);
         if (g_font_cache) break;
     }
     c_size = font_size; c_b = is_bold; c_i = is_italic; c_m = is_mono; c_h = is_heading; c_d = bidi;
@@ -531,6 +537,9 @@ static float measure_run_ex(HDC dc, const char* text, int len, float font_size,
     // exact integer tracking SetTextCharacterExtra applies at draw time
     // (0 for bidi runs, where non-zero extra disables Uniscribe reordering).
     int bidi = run_needs_bidi_face(text, len);
+    if (is_mono && !bidi && wn == len && font_size > 0.0f) {
+        return floorf((float)wn * font_size * 0.60f + 0.5f);
+    }
     int extra = bidi ? 0 : heading_tracking_px(font_size, is_heading, is_mono);
     float w = (float)sz.cx;
     if (extra != 0 && wn > 1)
@@ -561,7 +570,8 @@ static float x_for_byte_prefix(HDC dc, const char* text, int len, int bidx) {
     int widx = utf8_to_utf16(text, bidx);
     if (widx < 0) widx = 0; if (widx > wn) widx = wn;
     int dx[768];
-    if (!GetTextExtentExPointW(dc, wtmp, wn, 32767, NULL, dx, NULL)) return 0.0f;
+    SIZE sz;
+    if (!GetTextExtentExPointW(dc, wtmp, wn, 32767, NULL, dx, &sz)) return 0.0f;
     if (widx == 0) return 0.0f;
     return (float)dx[widx - 1];
 }
@@ -576,7 +586,8 @@ static int byte_index_at_x(HDC dc, const char* text, int len, float rec_w, float
         return approx;
     }
     int dx[768];
-    if (!GetTextExtentExPointW(dc, wtmp, wn, 32767, NULL, dx, NULL)) {
+    SIZE sz;
+    if (!GetTextExtentExPointW(dc, wtmp, wn, 32767, NULL, dx, &sz)) {
         int approx = (int)((x_off / (rec_w > 0 ? rec_w : 1.0f)) * len + 0.5f);
         if (approx < 0) approx = 0; if (approx > len) approx = len;
         return approx;
@@ -822,6 +833,21 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
         if ((int)ceilf(y + rh) > clip_bot) clip_bot = (int)ceilf(y + rh);
         RECT clip = { (int)floorf(x) - 1, clip_top, (int)ceilf(x + rw) + 2, clip_bot };
         UINT eto_flags = ETO_CLIPPED | (bidi ? ETO_RTLREADING : 0);
+        // For ASCII monospace runs, supply exact per-character advances matching
+        // viewport.zig's mono_advance (font_size * 0.60) so long syntax-highlighted
+        // tokens never drift from the next token's x position.
+        int mono_dx[768];
+        const int* use_dx = NULL;
+        if (is_mono && !bidi && wn == len && font_size > 0.0f) {
+            float adv = font_size * 0.60f;
+            int prev_x = 0;
+            for (int i = 0; i < wn; i++) {
+                int next_x = (int)floorf((float)(i + 1) * adv + 0.5f);
+                mono_dx[i] = next_x - prev_x;
+                prev_x = next_x;
+            }
+            use_dx = mono_dx;
+        }
 #ifdef TEST_HOOKS
         if (q_bilevel) {
             // Bi-level text ignores alpha blends: draw solid only when
@@ -863,10 +889,10 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
                 }
             }
         } else {
-            ExtTextOutW(g_draw_dc, ix, iy0, eto_flags, &clip, wtmp, wn, NULL);
+            ExtTextOutW(g_draw_dc, ix, iy0, eto_flags, &clip, wtmp, wn, use_dx);
         }
 #else
-        ExtTextOutW(g_draw_dc, ix, iy0, eto_flags, &clip, wtmp, wn, NULL);
+        ExtTextOutW(g_draw_dc, ix, iy0, eto_flags, &clip, wtmp, wn, use_dx);
 #endif
         SetBkMode(g_draw_dc, prev_bk);
         SetTextColor(g_draw_dc, prev_c);
@@ -883,13 +909,59 @@ void platform_draw_text(const char* text, int len, float x, float y, float font_
 // Selection highlight (port of macos.m paint_selection_highlight; same band
 // math, damage pads, row-span-gap logic; pixels flow through fill_rgba).
 // ---------------------------------------------------------------------------
+// Coalesce contiguous same-line selection rects into a single rectangle per
+// line before alpha-blending so adjacent words never double-blend at seams.
+typedef struct {
+    int active;
+    float doc_y;
+    float x0, y0, x1, y1;
+    int has_prev_row;
+    float prev_doc_y;
+    int prev_y1;
+} SelBandState;
+
+static void sel_band_flush(SelBandState* s) {
+    if (!s->active) return;
+    int iy0 = (int)floorf(s->y0);
+    int iy1 = (int)ceilf(s->y1);
+    if (s->has_prev_row && s->doc_y > s->prev_doc_y && iy0 < s->prev_y1) {
+        iy0 = s->prev_y1;
+    }
+    if (iy1 > iy0 && s->x1 > s->x0) {
+        fill_rgba(s->x0, (float)iy0, s->x1 - s->x0, (float)(iy1 - iy0), 56, 148, 250, 82);
+        s->has_prev_row = 1;
+        s->prev_doc_y = s->doc_y;
+        s->prev_y1 = iy1;
+    }
+    s->active = 0;
+}
+
+static void sel_band_add(SelBandState* s, float doc_y, float x0, float y0, float x1, float y1) {
+    if (x1 <= x0 || y1 <= y0) return;
+    if (s->active && fabsf(doc_y - s->doc_y) < 6.0f) {
+        if (x0 < s->x0) s->x0 = x0;
+        if (x1 > s->x1) s->x1 = x1;
+        if (y0 < s->y0) s->y0 = y0;
+        if (y1 > s->y1) s->y1 = y1;
+        return;
+    }
+    sel_band_flush(s);
+    s->active = 1;
+    s->doc_y = doc_y;
+    s->x0 = x0; s->y0 = y0; s->x1 = x1; s->y1 = y1;
+}
+
 static void paint_selection_highlight(void) {
     if ((!g_has_selection && !g_select_all) || g_text_record_count <= 0) return;
+    SelBandState band;
+    memset(&band, 0, sizeof(band));
     if (g_select_all) {
         for (int q = 0; q < g_text_record_count; q++) {
             QuadTextRecord* rec = &g_text_records[q];
-            fill_rgba(rec->x, rec->doc_y - g_scroll_y, rec->w, rec->h, 56, 148, 250, 82);
+            float view_y = rec->doc_y - g_scroll_y;
+            sel_band_add(&band, rec->doc_y, rec->x, view_y, rec->x + rec->w, view_y + rec->h);
         }
+        sel_band_flush(&band);
         return;
     }
     float p1x = g_sel_sx, p1y = g_sel_sy, p2x = g_sel_ex, p2y = g_sel_ey;
@@ -959,7 +1031,7 @@ static void paint_selection_highlight(void) {
             if (fabsf(prev->doc_y - rec->doc_y) < 6.0f) {
                 float glo = fmaxf(prev->x + prev->w, span_lo);
                 float ghi = fminf(rec->x, span_hi);
-                if (ghi > glo) fill_rgba(glo, view_y, ghi - glo, rec->h, 56, 148, 250, 82);
+                if (ghi > glo) sel_band_add(&band, rec->doc_y, glo, view_y, ghi, view_y + rec->h);
             }
         }
         if (is_first && is_last) {
@@ -981,9 +1053,10 @@ static void paint_selection_highlight(void) {
         if (c_end > c_start) {
             float x1 = rec->x + get_x_for_char_index(rec, utf8_to_utf16(rec->text, c_start));
             float x2 = rec->x + get_x_for_char_index(rec, utf8_to_utf16(rec->text, c_end));
-            if (x2 > x1) fill_rgba(x1, view_y, x2 - x1, rec->h, 56, 148, 250, 82);
+            if (x2 > x1) sel_band_add(&band, rec->doc_y, x1, view_y, x2, view_y + rec->h);
         }
     }
+    sel_band_flush(&band);
 }
 
 // Selection bounds in VIEW coords expanded by pad (damage box).
@@ -1060,7 +1133,12 @@ static void paint_copy_button(void) {
         if (!hov && !copied) continue;
         float bx, by, bw, bh;
         copy_button_rect(b, &bx, &by, &bw, &bh);
-        platform_draw_pill(bx, by, bw, bh, 5.0f, 51, 56, 66, 242, 89, 97, 115, 204);
+        int is_light = (g_synced_theme_dark == 0);
+        if (is_light) {
+            platform_draw_pill(bx, by, bw, bh, 5.0f, 242, 243, 245, 242, 204, 208, 216, 220);
+        } else {
+            platform_draw_pill(bx, by, bw, bh, 5.0f, 51, 56, 66, 242, 89, 97, 115, 204);
+        }
         const char* label = copied ? "Copied!" : "Copy";
         int ll = (int)strlen(label);
         WCHAR wl[16];
@@ -1072,7 +1150,10 @@ static void paint_copy_button(void) {
         SIZE sz = { 0, 0 };
         if (wn > 0) GetTextExtentPoint32W(g_draw_dc, wl, wn, &sz);
         int pbk = SetBkMode(g_draw_dc, TRANSPARENT);
-        COLORREF pc = SetTextColor(g_draw_dc, copied ? RGB(77, 217, 102) : RGB(217, 224, 235));
+        COLORREF text_col = is_light
+            ? (copied ? RGB(26, 127, 55) : RGB(46, 52, 64))
+            : (copied ? RGB(77, 217, 102) : RGB(217, 224, 235));
+        COLORREF pc = SetTextColor(g_draw_dc, text_col);
         if (wn > 0) ExtTextOutW(g_draw_dc, (int)(bx + (bw - sz.cx) * 0.5f),
                                 (int)(by + (bh - sz.cy) * 0.5f), 0, NULL, wl, wn, NULL);
         SetBkMode(g_draw_dc, pbk);
@@ -1108,14 +1189,51 @@ static int selected_text_utf8(char* out, int cap) {
         int k1 = 0, k2 = 0;
         float top_vx = scroll_doc_to_view(tx, ty, &k1);
         float bot_vx = scroll_doc_to_view(bx, by, &k2);
+        {
+            int min_in = 0, max_in = 0;
+            float min_edge = min_y, max_edge = max_y;
+            float min_d = 1e30f, max_d = 1e30f;
+            for (int s = 0; s < g_text_record_count; s++) {
+                QuadTextRecord* sr = &g_text_records[s];
+                float st = sr->doc_y, sb = sr->doc_y + sr->h;
+                if (min_y >= st && min_y <= sb) min_in = 1;
+                else {
+                    float d = fminf(fabsf(min_y - st), fabsf(min_y - sb));
+                    if (d < min_d) { min_d = d; min_edge = (fabsf(min_y - st) < fabsf(min_y - sb)) ? st : sb; }
+                }
+                if (max_y >= st && max_y <= sb) max_in = 1;
+                else {
+                    float d = fminf(fabsf(max_y - st), fabsf(max_y - sb));
+                    if (d < max_d) { max_d = d; max_edge = (fabsf(max_y - st) < fabsf(max_y - sb)) ? st : sb; }
+                }
+                if (min_in && max_in) break;
+            }
+            if (!min_in && min_d <= 4.0f) min_y = min_edge;
+            if (!max_in && max_d <= 4.0f) max_y = max_edge;
+        }
+        float min_row_y = 0.0f, max_row_y = 0.0f;
+        int min_found = 0, max_found = 0;
+        for (int s = 0; s < g_text_record_count; s++) {
+            QuadTextRecord* sr = &g_text_records[s];
+            if (!min_found && min_y >= sr->doc_y && min_y <= sr->doc_y + sr->h) {
+                min_row_y = sr->doc_y; min_found = 1;
+            }
+            if (!max_found && max_y >= sr->doc_y && max_y <= sr->doc_y + sr->h) {
+                max_row_y = sr->doc_y; max_found = 1;
+            }
+            if (min_found && max_found) break;
+        }
         float last_y = -9999.0f;
         for (int q = 0; q < g_text_record_count; q++) {
             QuadTextRecord* rec = &g_text_records[q];
             float r_top = rec->doc_y, r_bot = rec->doc_y + rec->h;
             if (r_bot < min_y - 4.0f || r_top > max_y + 4.0f) continue;
+            int in_min_row = min_found && fabsf(rec->doc_y - min_row_y) < rec->h * 0.5f;
+            int in_max_row = max_found && fabsf(rec->doc_y - max_row_y) < rec->h * 0.5f;
+            if (!in_min_row && !in_max_row && (min_y > r_bot || max_y < r_top)) continue;
             int c_start = 0, c_end = rec->len;
-            int is_first = (min_y >= r_top && min_y <= r_bot);
-            int is_last = (max_y >= r_top && max_y <= r_bot);
+            int is_first = in_min_row;
+            int is_last = in_max_row;
             if (is_first && is_last) {
                 float lx = fminf(top_vx, bot_vx), rx = fmaxf(top_vx, bot_vx);
                 if (rec->x + rec->w < lx || rec->x > rx) continue;
@@ -1153,19 +1271,25 @@ static void copy_selection_to_clipboard(void) {
     static char buf[65536];
     int n = selected_text_utf8(buf, (int)sizeof(buf) - 1);
     if (n <= 0) return;
-    WCHAR w[32768];
-    int wn = utf8_to_wide(buf, n, w, 32767);
+    int wn = MultiByteToWideChar(CP_UTF8, 0, buf, n, NULL, 0);
     if (wn <= 0) return;
-    w[wn] = 0;
     if (!OpenClipboard(g_hwnd)) return;
     EmptyClipboard();
     HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)(wn + 1) * sizeof(WCHAR));
     if (h) {
         WCHAR* p = (WCHAR*)GlobalLock(h);
-        if (p) { memcpy(p, w, (size_t)(wn + 1) * sizeof(WCHAR)); GlobalUnlock(h); }
-        else { GlobalFree(h); h = NULL; }
+        if (p) {
+            int written = MultiByteToWideChar(CP_UTF8, 0, buf, n, p, wn);
+            p[written > 0 ? written : 0] = 0;
+            GlobalUnlock(h);
+        } else {
+            GlobalFree(h);
+            h = NULL;
+        }
     }
-    if (h) SetClipboardData(CF_UNICODETEXT, h);
+    if (h) {
+        if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
+    }
     CloseClipboard();
 }
 static void select_all_document(void) {
@@ -2615,9 +2739,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == WM_READ_TICK) { smooth_timer_fire(); return 0; }
         break;
-    case WM_MOUSEMOVE:
-        mouse_move_at((float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp));
+    case WM_MOUSEMOVE: {
+        float mx = (float)GET_X_LPARAM(lp), my = (float)GET_Y_LPARAM(lp);
+        if (wp & MK_LBUTTON) {
+            g_mouse_x = mx;
+            g_mouse_y = my;
+            mouse_drag_at(mx, my);
+        } else {
+            mouse_move_at(mx, my);
+        }
         return 0;
+    }
     case WM_LBUTTONDOWN: {
         SetCapture(hwnd);
         SetFocus(hwnd);
@@ -2641,36 +2773,36 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEWHEEL: {
         short dz = GET_WHEEL_DELTA_WPARAM(wp);
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (lp == 0) GetCursorPos(&pt);
         ScreenToClient(hwnd, &pt);
-        int hovered = -1;
-        for (int i = 0; i < g_scrollable_block_count; i++) {
-            ScrollableBlockRecord* b = &g_scrollable_blocks[i];
-            if (pt.x >= b->x && pt.x <= b->x + b->w && pt.y >= b->y && pt.y <= b->y + b->h) {
-                hovered = b->id;
-                break;
-            }
+        g_mouse_x = (float)pt.x;
+        g_mouse_y = (float)pt.y;
+        int hovered = scroll_block_at_point(g_mouse_x, g_mouse_y);
+        int shift = (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) != 0;
+        double now_ms = (double)GetTickCount64();
+        if (shift) {
+            // Shift+wheel: wheel down (dz<0) scrolls content right (dx<0
+            // shifts block_scroll_x up, matching Zig's `- locked.dx`).
+            if (g_callbacks.on_scroll) g_callbacks.on_scroll((float)dz, 0.0f, hovered, 0, now_ms);
+        } else {
+            // WM_MOUSEWHEEL dz>0 = wheel up = content down (dy>0 scrolls back,
+            // matching the Zig applyScrollDelta sign: current - dy).
+            if (g_callbacks.on_scroll) g_callbacks.on_scroll(0.0f, (float)dz, hovered, 0, now_ms);
         }
-        // WM_MOUSEWHEEL dz>0 = wheel up = content down (dy>0 scrolls back,
-        // matching the Zig applyScrollDelta sign: current - dy).
-        if (g_callbacks.on_scroll) g_callbacks.on_scroll(0.0f, (float)dz, hovered, 0);
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     }
     case WM_MOUSEHWHEEL: {
         short dz = GET_WHEEL_DELTA_WPARAM(wp);
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (lp == 0) GetCursorPos(&pt);
         ScreenToClient(hwnd, &pt);
-        int hovered = -1;
-        for (int i = 0; i < g_scrollable_block_count; i++) {
-            ScrollableBlockRecord* b = &g_scrollable_blocks[i];
-            if (pt.x >= b->x && pt.x <= b->x + b->w && pt.y >= b->y && pt.y <= b->y + b->h) {
-                hovered = b->id;
-                break;
-            }
-        }
-        // Horizontal notch: tilt right (dz>0) pans content left (dx<0
+        g_mouse_x = (float)pt.x;
+        g_mouse_y = (float)pt.y;
+        int hovered = scroll_block_at_point(g_mouse_x, g_mouse_y);
+        // Horizontal notch: tilt right (dz>0) scrolls content right (dx<0
         // shifts block_scroll_x up, matching Zig's `- locked.dx`).
-        if (g_callbacks.on_scroll) g_callbacks.on_scroll(-(float)dz, 0.0f, hovered, 0);
+        if (g_callbacks.on_scroll) g_callbacks.on_scroll(-(float)dz, 0.0f, hovered, 0, (double)GetTickCount64());
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     }
@@ -2699,6 +2831,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CHAR: {
+        // Control characters from Ctrl+C (0x03) / Ctrl+A (0x01) handle copy
+        // and select-all even when WM_CHAR is posted directly.
+        if (wp == 3) { copy_selection_to_clipboard(); return 0; }
+        if (wp == 1) { select_all_document(); return 0; }
         // WM_CHAR carries the translated character (Shift+/ => '?').
         if (!key_mods_plain()) return 0;
         int c = (int)wp;
