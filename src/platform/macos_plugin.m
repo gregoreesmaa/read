@@ -11,6 +11,8 @@
 #include <time.h> // start stamp for the mtime check
 #include <unistd.h> // access/unlink/write(2) diagnostics (no fprintf/stdio)
 #include <fcntl.h> // O_WRONLY for the quiet-spawn redirections
+#include <signal.h> // kill/SIGKILL for hung child timeout
+#include <stdint.h> // uint64_t for monotonic timeout tracking
 #include <string.h> // strcmp/strlen/strchr/memcpy
 #include <crt_externs.h> // _NSGetEnviron: children inherit our environment
 #include <sys/types.h> // pid_t
@@ -31,10 +33,18 @@
 // Failures append to stderr; nothing here ever dialogs, crashes,
 // invalidates, or touches Viewport/cache state — arrival wiring is Task 5.
 #define PLUGIN_MAX_INFLIGHT 8
+#define PLUGIN_TIMEOUT_MS 30000ull
 static pid_t plugin_pid[PLUGIN_MAX_INFLIGHT] = { 0 };
 static time_t plugin_start[PLUGIN_MAX_INFLIGHT] = { 0 };
+static uint64_t plugin_start_ms[PLUGIN_MAX_INFLIGHT] = { 0 };
 static char plugin_src[PLUGIN_MAX_INFLIGHT][512];
 static char plugin_out[PLUGIN_MAX_INFLIGHT][512];
+
+static uint64_t plugin_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 // Per-job outcome history for Task 5: the reap frees the slot, so the
 // exit-status dimension would be unrecoverable from the drain count
@@ -77,6 +87,7 @@ int pluginOutcomeFor(const char* outfile) {
 static int plugin_spawnq(const char* file, char* const argv[], pid_t* pid) {
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     for (int fd = 1; fd <= 2; fd++)
         posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_WRONLY, 0);
     int rc = posix_spawnp(pid, file, &actions, NULL, argv, *_NSGetEnviron());
@@ -119,6 +130,7 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
     }
     plugin_pid[slot] = pid;
     plugin_start[slot] = start;
+    plugin_start_ms[slot] = plugin_now_ms();
     plugin_copy512(plugin_src[slot], srcfile);
     plugin_copy512(plugin_out[slot], outfile);
     return 1;
@@ -133,10 +145,19 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
 // drained. Touches no Viewport/cache/UI state.
 int pollPluginCompletions(void) {
     int drained = 0;
+    uint64_t now_ms = plugin_now_ms();
     for (int i = 0; i < PLUGIN_MAX_INFLIGHT; i++) {
         if (plugin_pid[i] <= 0) continue;
         int status = 0;
         pid_t pid = waitpid(plugin_pid[i], &status, WNOHANG);
+        if (pid == 0) {
+            if (now_ms > plugin_start_ms[i] && now_ms - plugin_start_ms[i] > PLUGIN_TIMEOUT_MS) {
+                kill(plugin_pid[i], SIGKILL);
+                pid = waitpid(plugin_pid[i], &status, 0);
+            } else {
+                continue;
+            }
+        }
         if (pid <= 0) continue;
         struct stat st;
         int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
@@ -159,6 +180,7 @@ int pollPluginCompletions(void) {
         }
         plugin_hist_record(plugin_out[i], ok);
         plugin_pid[i] = 0;
+        plugin_start_ms[i] = 0;
         drained++;
         unlink(plugin_src[i]);
     }

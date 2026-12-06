@@ -462,10 +462,10 @@ static NSFont* get_font_for_style(float font_size, int is_bold, int is_italic, i
     if (fe->occupied && fe->key == fkey && fe->size == font_size && fe->font) return fe->font;
     NSFont* resolved = font_resolve_uncached(font_size, is_bold, is_italic, is_mono, is_heading);
     if (resolved) {
-        if (fe->occupied && fe->font) CFRelease((__bridge CFTypeRef)fe->font);
         fe->key = fkey;
         fe->size = font_size;
         fe->font = resolved;
+        fe->occupied = 1;
     }
     return resolved;
 }
@@ -706,62 +706,12 @@ static inline float heading_kern_pts(float font_size, int is_heading) {
     return is_heading ? -0.015f * font_size : 0.0f;
 }
 
-// Chunked entry for long runs (issue #388): shapes the head piece (which
-// carries the cached CTLine + metrics) then a chain of cached 448 B tail
-// pieces linked through slice/aw (repurposed: slice==NULL + aw>0 marks a
-// chunk link, never rasterized). Sizing sums advances; drawing walks the
-// chain. Bounded: 8 links cover ~4 KiB; longer runs take the legacy path.
-#define SHAPE_CHUNK_LEN 448
-#define SHAPE_CHUNK_LINKS 8
-typedef struct ShapeChunk { ShapedEntry* pieces[SHAPE_CHUNK_LINKS + 1]; int n; } ShapeChunk;
-
-// Forward: the single-piece shaper below.
-static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
-                              int is_bold, int is_italic, int is_mono, int is_heading,
-                              int rasterize);
-
-// Chunk a long run into cacheable pieces; fills c, returns head or NULL.
-// Every piece shapes through the normal cache (hits stay hits), so a long
-// line costs one NSString per NEW piece and zero per frame thereafter.
-static ShapedEntry* shape_run_chunked(const char* text, int len, float font_size,
+// Shape (or hit) a run. Long runs (>= 511 B) return NULL and fall through
+// cleanly to draw_text_legacy.
+static ShapedEntry* shape_run(const char* text, int len, float font_size,
                               int is_bold, int is_italic, int is_mono, int is_heading,
                               int rasterize) {
-    static ShapeChunk s_chunk; // main thread only, like all shaping state
-    ShapedEntry* head = shape_run_piece(text, SHAPE_CHUNK_LEN, font_size,
-                                        is_bold, is_italic, is_mono, is_heading, rasterize);
-    if (!head || !head->line) return NULL;
-    s_chunk.pieces[0] = head;
-    s_chunk.n = 1;
-    int off = SHAPE_CHUNK_LEN;
-    while (off < len && s_chunk.n <= SHAPE_CHUNK_LINKS) {
-        int take = len - off > SHAPE_CHUNK_LEN ? SHAPE_CHUNK_LEN : len - off;
-        ShapedEntry* p = shape_run_piece(text + off, take, font_size,
-                                         is_bold, is_italic, is_mono, is_heading, rasterize);
-        if (!p || !p->line) return NULL;
-        s_chunk.pieces[s_chunk.n++] = p;
-        off += take;
-    }
-    if (off < len) return NULL; // past the link budget: caller goes legacy
-    // Sum advances into the head (draw walks s_chunk, sizing reads head).
-    float w = 0, h = 0, asc = 0, desc = 0;
-    for (int k = 0; k < s_chunk.n; k++) {
-        w += s_chunk.pieces[k]->w;
-        if (s_chunk.pieces[k]->h > h) h = s_chunk.pieces[k]->h;
-        if (s_chunk.pieces[k]->ascent > asc) asc = s_chunk.pieces[k]->ascent;
-        if (s_chunk.pieces[k]->descent > desc) desc = s_chunk.pieces[k]->descent;
-    }
-    head->w = w;
-    head->h = h;
-    head->ascent = asc;
-    head->descent = desc;
-    return head;
-}
-
-// Shape (or hit) one cacheable piece. Single-piece body shared by short
-// runs (direct) and long runs (via the chunker above, one call per piece).
-static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
-                              int is_bold, int is_italic, int is_mono, int is_heading,
-                              int rasterize) {
+    if (!text || len <= 0 || len >= 511) return NULL;
     uint64_t key = shape_key(text, len, font_size, is_bold, is_italic, is_mono, is_heading);
     ShapedEntry* e = &g_shape_cache[key % SHAPE_CACHE_CAP];
     if (e->occupied && e->key == key && e->len == len &&
@@ -813,18 +763,6 @@ static ShapedEntry* shape_run_piece(const char* text, int len, float font_size,
 
     if (rasterize) shape_rasterize_entry(e, nsFont, str, kern);
     return e;
-}
-
-// Shape (or hit) a run. Short runs shape one piece directly; long runs
-// (>= 511 B) fan out through the chunker above so every byte stays cached
-// instead of re-shaping every frame. NULL only for empty input or an
-// over-budget long run (caller draws those via the legacy path).
-static ShapedEntry* shape_run(const char* text, int len, float font_size,
-                              int is_bold, int is_italic, int is_mono, int is_heading,
-                              int rasterize) {
-    if (!text || len <= 0) return NULL;
-    if (len >= 511) return shape_run_chunked(text, len, font_size, is_bold, is_italic, is_mono, is_heading, rasterize);
-    return shape_run_piece(text, len, font_size, is_bold, is_italic, is_mono, is_heading, rasterize);
 }
 
 // Rasterize an already-shaped entry into the atlas (idempotent).
@@ -1904,11 +1842,8 @@ static BOOL g_copy_label_measured = NO;
                     BOOL isHttp = [lower hasPrefix:@"http://"] || [lower hasPrefix:@"https://"];
                     if (!isHttp && g_callbacks.on_link) {
                         g_callbacks.on_link(rec->link_url, (int)strlen(rec->link_url));
-                    } else {
-                        NSURL* url = [NSURL URLWithString:urlStr];
-                        if (url) {
-                            [[NSWorkspace sharedWorkspace] openURL:url];
-                        }
+                    } else if (isHttp) {
+                        platform_open_url_external(rec->link_url, (int)strlen(rec->link_url));
                     }
                     mark_link_visited(rec->link_url);
                     break;
@@ -1984,9 +1919,11 @@ static BOOL g_copy_label_measured = NO;
 - (void)openClickedLink:(NSMenuItem *)sender {
     NSString* urlStr = sender.representedObject;
     if (urlStr) {
-        NSURL* url = [NSURL URLWithString:urlStr];
-        if (url) [[NSWorkspace sharedWorkspace] openURL:url];
-        mark_link_visited([urlStr UTF8String]);
+        const char* utf8 = [urlStr UTF8String];
+        if (utf8) {
+            platform_open_url_external(utf8, (int)strlen(utf8));
+            mark_link_visited(utf8);
+        }
     }
 }
 
@@ -3210,8 +3147,7 @@ void platform_set_test_bypass(int pill_direct, int shape_direct) {
 // (a==255) collapses to RGB-only identity; translucent runs keep their
 // alpha in the key.
 static inline uint32_t run_color_group(unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
-    if (a == 255) return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
-    return 0xFF000000u | ((uint32_t)(r ^ g ^ b ^ a) << 16) | ((uint32_t)a << 8) | 0x01u;
+    return ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | (uint32_t)a;
 }
 
 // Batched text-run draw (#389 GPU): consecutive same-color runs share one
@@ -4600,6 +4536,12 @@ void platform_open_url_external(const char* url, int url_len) {
     NSString* urlStr = [[NSString alloc] initWithBytes:url
         length:(NSUInteger)url_len encoding:NSUTF8StringEncoding];
     if (!urlStr) return;
+    NSString* lower = [urlStr lowercaseString];
+    if (![lower hasPrefix:@"http://"] &&
+        ![lower hasPrefix:@"https://"] &&
+        ![lower hasPrefix:@"mailto:"]) {
+        return;
+    }
     NSURL* nsurl = [NSURL URLWithString:urlStr];
     if (nsurl) [[NSWorkspace sharedWorkspace] openURL:nsurl];
 }
@@ -4694,6 +4636,11 @@ static NSURLSession* image_session(void) {
         newRequest:(NSURLRequest *)request
         completionHandler:(void (^)(NSURLRequest *))completionHandler {
     (void)session; (void)response;
+    if (![[request.URL.scheme lowercaseString] isEqualToString:@"https"] ||
+        request.URL.user != nil || request.URL.password != nil) {
+        completionHandler(nil);
+        return;
+    }
     int slot = fetch_track_slot(task);
     if (fetch_redirects[slot] >= READ_REMOTE_MAX_REDIRECTS) {
         completionHandler(nil);

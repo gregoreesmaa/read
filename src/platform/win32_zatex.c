@@ -38,6 +38,7 @@
 // - Caps negotiation (zatex_capabilities / _ex stride / x_scale / color
 //   tails / typed latch) mirrors macos_zatex.m exactly.
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -129,10 +130,10 @@ enum { ZATEX_OK = 0, ZATEX_UNAVAILABLE = 1, ZATEX_FALLBACK = 2, ZATEX_OVERFLOW =
 // win32.c owns: utf8_to_wide, normalize_path, fill_rgba, g_draw_dc,
 // g_memdc, g_force_bilevel (TEST_HOOKS).
 
-typedef int32_t (__cdecl *ZatexLayoutFn)(const char *, size_t, BOOL, const ZatexMetrics *,
+typedef int32_t (__cdecl *ZatexLayoutFn)(const char *, size_t, bool, const ZatexMetrics *,
                                         ZatexRun *, size_t, ZatexRule *, size_t,
                                         uint16_t *, size_t, ZatexLayout *);
-typedef int32_t (__cdecl *ZatexLayoutExFn)(const char *, size_t, BOOL, const ZatexMetrics *,
+typedef int32_t (__cdecl *ZatexLayoutExFn)(const char *, size_t, bool, const ZatexMetrics *,
                                            void *, size_t, size_t, ZatexRule *, size_t,
                                            uint16_t *, size_t, ZatexLayout *);
 typedef uint32_t (__cdecl *ZatexCapsFn)(void);
@@ -405,11 +406,11 @@ static int zatex_layout_once(const char *tex, int tex_len, int display) {
     }
     memset(out, 0, sizeof(*out));
     int32_t rc = z.negotiated_ex
-        ? z.layout_ex(tex, (size_t)tex_len, display, &zatex_metrics,
+        ? z.layout_ex(tex, (size_t)tex_len, display != 0, &zatex_metrics,
                       zatex_runs_x, ZATEX_RUNS_CAP, ZATEX_RUN_SIZE_CUR,
                       zatex_rules, ZATEX_RULES_CAP,
                       zatex_glyphs, ZATEX_GLYPHS_CAP, out)
-        : z.layout(tex, (size_t)tex_len, display, &zatex_metrics,
+        : z.layout(tex, (size_t)tex_len, display != 0, &zatex_metrics,
                    (ZatexRun *)zatex_runs_x, ZATEX_RUNS_CAP, zatex_rules, ZATEX_RULES_CAP,
                    zatex_glyphs, ZATEX_GLYPHS_CAP, out);
     if (rc == 0) {
@@ -436,7 +437,7 @@ static int zatex_layout_once(const char *tex, int tex_len, int display) {
         return ZATEX_UNAVAILABLE;
     }
     for (size_t i = 0; i < sizeof(*out) / 8; i++) ((volatile uint64_t *)out)[i] = 0;
-    int32_t rc = z.layout_ex(tex, (size_t)tex_len, display, &zatex_metrics,
+    int32_t rc = z.layout_ex(tex, (size_t)tex_len, display != 0, &zatex_metrics,
                              zatex_runs_x, ZATEX_RUNS_CAP, ZATEX_RUN_SIZE_CUR,
                              zatex_rules, ZATEX_RULES_CAP,
                              zatex_glyphs, ZATEX_GLYPHS_CAP, out);

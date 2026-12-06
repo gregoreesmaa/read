@@ -558,12 +558,15 @@ fn pluginEnsureDir(path_z: [*:0]const u8) bool {
 extern "kernel32" fn CreateDirectoryW(lpPathName: [*:0]const u16, lpSecurityAttributes: ?*anyopaque) callconv(.winapi) c_int;
 const WIN32_FILE_ATTRIBUTE_DATA = extern struct {
     dwFileAttributes: u32,
-    ftCreationTime: u64,
-    ftLastAccessTime: u64,
-    ftLastWriteTime: u64,
+    ftCreationTime: [2]u32,
+    ftLastAccessTime: [2]u32,
+    ftLastWriteTime: [2]u32,
     nFileSizeHigh: u32,
     nFileSizeLow: u32,
 };
+comptime {
+    std.debug.assert(@sizeOf(WIN32_FILE_ATTRIBUTE_DATA) == 36);
+}
 extern "kernel32" fn GetFileAttributesExW(lpFileName: [*:0]const u16, fInfoLevelId: u32, lpFileInformation: *WIN32_FILE_ATTRIBUTE_DATA) callconv(.winapi) c_int;
 
 /// mkdir -p for the three plugin levels under root. Cold path only.
@@ -1465,8 +1468,8 @@ fn onTick(dt_ms: f32) callconv(.c) c_int {
     }
     foldPendingScroll(1.0);
     g_smooth.setTarget(g_smooth.target, g_app.max_scroll_y);
-    const settled = g_smooth.tick(dt_ms / 1000.0);
     const was_settled = g_smooth.settled();
+    const settled = g_smooth.tick(dt_ms / 1000.0);
     g_smooth.current = layout.SmoothScroll.quantize(g_smooth.current, 1.0);
     g_app.scroll_y = g_smooth.current;
     // The timer fire keys its single invalidation on the platform
@@ -1671,6 +1674,14 @@ pub fn classifyLink(url: []const u8) LinkKind {
     return .external;
 }
 
+/// Strict case-insensitive URL scheme allowlist for external link dispatch:
+/// only `http://`, `https://`, and `mailto:` may be passed to the OS shell.
+pub fn isAllowedExternalUrl(url: []const u8) bool {
+    return hasSchemePrefix(url, "http://") or
+        hasSchemePrefix(url, "https://") or
+        hasSchemePrefix(url, "mailto:");
+}
+
 /// Split a same-window `.md` target into filesystem path + `#fragment`
 /// (`doc.md#sec` opens the doc, then lands on the section). Strips
 /// `file://` and query strings. Pure: unit-tested below.
@@ -1737,6 +1748,7 @@ fn measureConfig() layout.ViewportConfig {
         .window_width = g_app.window_width,
         .window_height = g_app.window_height,
         .scroll_y = 0.0,
+        .base_font_size = g_text_scale.effectiveBase(),
         .image_size_fn = gatedImageSize,
         .math_size_fn = liveMathSizeFn(),
         .math_error_fn = liveMathErrorFn(),
@@ -1781,6 +1793,7 @@ fn activateMappedFile(mapped: mmap.MappedFile, reset_scroll: bool) void {
     imageSizeCacheReset();
     layout.mathBoxCacheReset(&g_math_box_cache);
     layout.tokenCacheReset(&g_token_cache);
+    g_remote_seen = false;
     updateDocumentMetrics();
     // Cold path like the open path above: scan + metrics touched every
     // page, so keep only the first viewport +/-1 screen resident.
@@ -2112,8 +2125,9 @@ fn onLink(url_ptr: [*]const u8, url_len: c_int) callconv(.c) void {
             }
         },
         .external => {
-            // http(s), other schemes, non-md locals: unchanged behavior —
-            // the platform opens them outside the reader.
+            // Strict scheme allowlist: only http(s) and mailto are handed
+            // to the platform shell (blocks file://, javascript:, local execs).
+            if (!isAllowedExternalUrl(url)) return;
             bridge.platform_open_url_external(url_ptr, url_len);
         },
     }
@@ -5453,4 +5467,26 @@ test "settled scroll steps sync the platform mirror (scroll presents)" {
         presentSettledScroll(0.0);
         try t.expectEqual(@as(f32, 80.0), bridge.platform_test_scroll_synced());
     }
+}
+
+test "WIN32_FILE_ATTRIBUTE_DATA ABI size is exactly 36 bytes" {
+    try std.testing.expectEqual(@as(usize, 36), @sizeOf(WIN32_FILE_ATTRIBUTE_DATA));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(WIN32_FILE_ATTRIBUTE_DATA, "nFileSizeHigh"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(WIN32_FILE_ATTRIBUTE_DATA, "nFileSizeLow"));
+}
+
+test "onLink external scheme allowlist: http(s) and mailto only" {
+    try std.testing.expect(isAllowedExternalUrl("http://example.com"));
+    try std.testing.expect(isAllowedExternalUrl("https://example.com/a?b=1"));
+    try std.testing.expect(isAllowedExternalUrl("HTTP://EXAMPLE.COM/"));
+    try std.testing.expect(isAllowedExternalUrl("HTTPS://example.com"));
+    try std.testing.expect(isAllowedExternalUrl("mailto:user@example.com"));
+    try std.testing.expect(isAllowedExternalUrl("MAILTO:user@example.com"));
+    try std.testing.expect(!isAllowedExternalUrl("file:///etc/passwd"));
+    try std.testing.expect(!isAllowedExternalUrl("javascript:alert(1)"));
+    try std.testing.expect(!isAllowedExternalUrl("ftp://example.com/file"));
+    try std.testing.expect(!isAllowedExternalUrl("cmd:/c calc"));
+    try std.testing.expect(!isAllowedExternalUrl("\\\\server\\share\\file.exe"));
+    try std.testing.expect(!isAllowedExternalUrl("image.png"));
+    try std.testing.expect(!isAllowedExternalUrl(""));
 }

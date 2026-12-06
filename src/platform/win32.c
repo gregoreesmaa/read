@@ -363,10 +363,7 @@ static FILE* open_bundled_font(const char* name) {
                 int wn = lstrlenW(wfull);
                 for (const char* p = name; *p && wn < 2047; p++) wfull[wn++] = (WCHAR)(unsigned char)*p;
                 wfull[wn] = L'\0';
-                char full[2048] = { 0 };
-                int fi = 0;
-                for (int i = 0; wfull[i] && fi < 2047; i++) full[fi++] = (char)(wfull[i] & 0xFF);
-                FILE* f = fopen(full, "rb");
+                FILE* f = _wfopen(wfull, L"rb");
                 if (f) return f;
             }
         }
@@ -1123,6 +1120,27 @@ static float get_x_for_char_index(QuadTextRecord* rec, int char_idx) {
 // ---------------------------------------------------------------------------
 // Pixel primitives (all draw into g_draw_dc; no-ops outside a draw pass)
 // ---------------------------------------------------------------------------
+static int clip_dib_rect(int* x0, int* y0, int* x1, int* y1) {
+    if (!g_dib_bits) return 0;
+    if (*x0 < 0) *x0 = 0;
+    if (*y0 < 0) *y0 = 0;
+    if (*x1 > g_dib_w) *x1 = g_dib_w;
+    if (*y1 > g_dib_h) *y1 = g_dib_h;
+    if (g_draw_clip_depth > 0) {
+        RECT cb;
+        int cr = GetClipBox(g_draw_dc, &cb);
+        if (cr == NULLREGION) return 0;
+        if (cr != ERROR) {
+            if (*x0 < cb.left) *x0 = cb.left;
+            if (*y0 < cb.top) *y0 = cb.top;
+            if (*x1 > cb.right) *x1 = cb.right;
+            if (*y1 > cb.bottom) *y1 = cb.bottom;
+        }
+    }
+    if (*x1 <= *x0 || *y1 <= *y0) return 0;
+    GdiFlush();
+    return 1;
+}
 static __attribute__((noinline)) void fill_rgba_px(int x0, int y0, int x1, int y1,
                          unsigned char r, unsigned char gg, unsigned char b, unsigned char a) {
     if (!g_draw_dc || x1 <= x0 || y1 <= y0) return;
@@ -1133,9 +1151,7 @@ static __attribute__((noinline)) void fill_rgba_px(int x0, int y0, int x1, int y
         return;
     }
     // Translucent src-over onto the DIB (all of ours are opaque dst).
-    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
-    if (x1 > g_dib_w) x1 = g_dib_w; if (y1 > g_dib_h) y1 = g_dib_h;
-    if (x1 <= x0 || y1 <= y0 || !g_dib_bits) return;
+    if (!clip_dib_rect(&x0, &y0, &x1, &y1)) return;
     unsigned ia = a, inv = 255 - ia;
     for (int yy = y0; yy < y1; yy++) {
         unsigned char* row = g_dib_bits + (size_t)yy * g_dib_w * 4;
@@ -1183,9 +1199,7 @@ void platform_draw_pill(float x, float y, float w, float h, float radius,
         DeleteObject(fbr); DeleteObject(pen);
         return;
     }
-    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
-    if (x1 > g_dib_w) x1 = g_dib_w; if (y1 > g_dib_h) y1 = g_dib_h;
-    if (x1 <= x0 || y1 <= y0 || !g_dib_bits) return;
+    if (!clip_dib_rect(&x0, &y0, &x1, &y1)) return;
     float cx0 = x + rr, cx1 = x + w - rr, cy0 = y + rr, cy1 = y + h - rr;
     float edge_band = 0.5f + s;
     unsigned ia = fa, inv = 255 - ia;
@@ -1812,7 +1826,9 @@ static void select_all_document(void) {
 static int framebuffer_ensure(int w, int h) {
     if (w <= 0 || h <= 0) return 0;
     if (g_dib && w == g_dib_w && h == g_dib_h) return 1;
-    if (g_memdc) { DeleteDC(g_memdc); g_memdc = NULL; g_dib = NULL; g_dib_bits = NULL; }
+    if (g_memdc) { DeleteDC(g_memdc); g_memdc = NULL; }
+    if (g_dib) { DeleteObject(g_dib); g_dib = NULL; }
+    g_dib_bits = NULL;
     HDC sdc = GetDC(NULL);
     BITMAPINFO bi;
     memset(&bi, 0, sizeof(bi));
@@ -1827,7 +1843,8 @@ static int framebuffer_ensure(int w, int h) {
     ReleaseDC(NULL, sdc);
     if (!g_memdc || !g_dib) {
         if (g_memdc) { DeleteDC(g_memdc); g_memdc = NULL; }
-        g_dib = NULL; g_dib_bits = NULL; g_dib_w = g_dib_h = 0;
+        if (g_dib) { DeleteObject(g_dib); g_dib = NULL; }
+        g_dib_bits = NULL; g_dib_w = g_dib_h = 0;
         return 0;
     }
     SelectObject(g_memdc, g_dib);
@@ -1987,10 +2004,12 @@ void platform_register_scrollable_block(int block_id, float x, float y, float w,
     g_scrollable_blocks[g_scrollable_block_count].scroll_x = scroll_x;
     g_scrollable_block_count++;
 }
+static unsigned g_watch_reload_gen = 0;
 void platform_clear_selection(void) {
     g_has_selection = 0;
     g_select_all = 0;
     g_selection_mode = 0;
+    g_watch_reload_gen++;
 }
 
 
@@ -2001,7 +2020,9 @@ void platform_clear_selection(void) {
 // size query/draw (cold), results cached in the 64-slot record table.
 // ---------------------------------------------------------------------------
 static char g_doc_dir[1024] = {0};
+static void image_cache_clear(void);
 void platform_set_document_dir(const char* path, int path_len) {
+    image_cache_clear();
     g_doc_dir[0] = '\0';
     if (!path || path_len <= 0) return;
     int end = path_len;
@@ -2094,6 +2115,26 @@ static int g_images_armed = 0;
 #define WM_ANIM_TICK (WM_APP + 3)
 static UINT_PTR g_anim_timer = 0;
 static void anim_timer_ensure(void);
+static void image_cache_clear(void) {
+    for (int i = 0; i < g_image_cache_count; i++) {
+        CachedImageRecord* r = &g_image_cache[i];
+        if (r->frames) {
+            for (int f = 0; f < r->frame_count; f++) {
+                if (r->frames[f]) DeleteObject(r->frames[f]);
+            }
+            free(r->frames);
+        } else if (r->bmp) {
+            DeleteObject(r->bmp);
+        }
+        free(r->delays_ms);
+    }
+    memset(g_image_cache, 0, sizeof(g_image_cache));
+    g_image_cache_count = 0;
+    if (g_anim_timer && g_hwnd) {
+        KillTimer(g_hwnd, WM_ANIM_TICK);
+        g_anim_timer = 0;
+    }
+}
 #ifdef TEST_HOOKS
 static unsigned long g_test_image_draws = 0;
 #endif
@@ -2267,6 +2308,12 @@ static int decode_wic_into(CachedImageRecord* rec, const WCHAR* wpath) {
         return 0;
     }
     size_t canvas_bytes = (size_t)cw * (size_t)ch * 4;
+    {
+        const unsigned long long kMaxAnimBytes = 64ULL * 1024ULL * 1024ULL;
+        unsigned long long max_f = canvas_bytes ? (kMaxAnimBytes / (unsigned long long)canvas_bytes) : 1;
+        if (max_f < 1) max_f = 1;
+        if ((unsigned long long)nframes > max_f) nframes = (UINT)max_f;
+    }
     unsigned char* canvas = (unsigned char*)calloc(1, canvas_bytes);
     unsigned char* prev_canvas = (unsigned char*)malloc(canvas_bytes);
     HBITMAP* frames = (HBITMAP*)calloc(nframes, sizeof(HBITMAP));
@@ -2398,9 +2445,9 @@ static float parse_svg_attr_float(const char* tag, const char* attr) {
     }
     return 0.0f;
 }
-static void parse_svg_dims(const char* path, int* out_w, int* out_h) {
+static void parse_svg_dims(const WCHAR* wpath, int* out_w, int* out_h) {
     int iw = 600, ih = 400;
-    FILE* f = fopen(path, "rb");
+    FILE* f = _wfopen(wpath, L"rb");
     if (f) {
         char buf[4096];
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
@@ -2472,12 +2519,12 @@ static void* d2d_ensure(void) {
     return g_d2d_factory;
 }
 
-static int decode_svg_into(CachedImageRecord* rec, const char* path, const WCHAR* wpath) {
+static int decode_svg_into(CachedImageRecord* rec, const WCHAR* wpath) {
     IWICImagingFactory* wic = wic_ensure();
     void* d2d = d2d_ensure();
     if (!wic || !d2d || !g_sh_stream) return 0;
     int iw = 600, ih = 400;
-    parse_svg_dims(path, &iw, &ih);
+    parse_svg_dims(wpath, &iw, &ih);
     IWICBitmap* wbmp = NULL;
     if (FAILED(IWICImagingFactory_CreateBitmap(wic, (UINT)iw, (UINT)ih, &kWicFmtPBGRA,
             WICBitmapCacheOnLoad, &wbmp)) || !wbmp)
@@ -2554,7 +2601,7 @@ static int decode_image_into(CachedImageRecord* rec, const char* path) {
     int wn = utf8_path_to_wide(path, (int)strlen(path), w, 2047);
     if (wn <= 0) return 0;
     w[wn] = 0;
-    if (path_is_svg(path)) return decode_svg_into(rec, path, w);
+    if (path_is_svg(path)) return decode_svg_into(rec, w);
     if (decode_wic_into(rec, w)) return 1;
 #ifdef READ_GDIP
     gdip_ensure();
@@ -2700,7 +2747,9 @@ static void draw_placeholder_alt(const char* alt, int alt_len, float x, float y,
     if (cap > 96) cap = 96;
     if (cap <= 0) return;
     int n = alt_len < cap ? alt_len : cap;
-    while (n > 0 && ((unsigned char)alt[n] & 0xC0) == 0x80) n--;
+    if (n < alt_len) {
+        while (n > 0 && ((unsigned char)alt[n] & 0xC0) == 0x80) n--;
+    }
     if (n <= 0) return;
     // UNRECORDED alt caption (same rule as macos.m: no record-model ghost).
     float s = g_dpi_scale;
@@ -2777,8 +2826,15 @@ void platform_glyph_cache_stats(unsigned long long* hits, unsigned long long* mi
 }
 #endif
 
+static int url_has_safe_external_scheme(const char* url, int url_len) {
+    if (!url || url_len <= 0) return 0;
+    if (url_len >= 7 && _strnicmp(url, "http://", 7) == 0) return 1;
+    if (url_len >= 8 && _strnicmp(url, "https://", 8) == 0) return 1;
+    if (url_len >= 7 && _strnicmp(url, "mailto:", 7) == 0) return 1;
+    return 0;
+}
 void platform_open_url_external(const char* url, int url_len) {
-    if (!url || url_len <= 0) return;
+    if (!url_has_safe_external_scheme(url, url_len)) return;
     char tmp[2048];
     int n = url_len < 2047 ? url_len : 2047;
     memcpy(tmp, url, (size_t)n);
@@ -3078,6 +3134,7 @@ static DWORD g_watch_size_hi = 0;
 static int g_watch_attr_valid = 0;
 static int g_watch_armed = 0;
 static UINT_PTR g_watch_timer = 0;
+static ULONGLONG g_watch_last_fire_ms = 0;
 static void apply_window_appearance(int dark);
 static void watch_timer_fire(void) {
     if (!g_watch_armed || !g_watch_wpath[0]) return;
@@ -3089,11 +3146,24 @@ static void watch_timer_fire(void) {
         fad.nFileSizeLow != g_watch_size_lo ||
         fad.nFileSizeHigh != g_watch_size_hi;
     if (!changed) return;
+    ULONGLONG now_ms = GetTickCount64();
+    if (g_watch_last_fire_ms != 0 && now_ms - g_watch_last_fire_ms < 500ULL) return;
+    g_watch_last_fire_ms = now_ms;
+    FILETIME prev_mtime = g_watch_mtime;
+    DWORD prev_lo = g_watch_size_lo, prev_hi = g_watch_size_hi;
+    int prev_valid = g_watch_attr_valid;
+    unsigned prev_gen = g_watch_reload_gen;
     g_watch_mtime = fad.ftLastWriteTime;
     g_watch_size_lo = fad.nFileSizeLow;
     g_watch_size_hi = fad.nFileSizeHigh;
     g_watch_attr_valid = 1;
     if (g_callbacks.on_file_changed) g_callbacks.on_file_changed();
+    if (g_watch_armed && g_watch_reload_gen == prev_gen) {
+        g_watch_mtime = prev_mtime;
+        g_watch_size_lo = prev_lo;
+        g_watch_size_hi = prev_hi;
+        g_watch_attr_valid = prev_valid;
+    }
     if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
 }
 void platform_unwatch_file(void) {
@@ -3381,17 +3451,13 @@ static void mouse_down_at(float vx, float vy, int clicks) {
             if (vx >= rec->x && vx <= rec->x + rec->w &&
                 g_sel_sy >= rec->doc_y && g_sel_sy <= rec->doc_y + rec->h) {
                 float mid_y = rec->doc_y + rec->h * 0.5f;
-                int u16 = byte_index_at_x(g_draw_dc ? g_draw_dc : g_memdc,
-                                          rec->text, rec->len, rec->w, vx - rec->x);
-                int b = utf16_to_utf8(rec->text, rec->len, u16);
+                int b = get_char_index_at_x(rec, vx - rec->x);
                 int ws = word_start_in_bytes(rec->text, rec->len, b);
                 int we = word_end_in_bytes(rec->text, rec->len, b);
                 float svx0, svx1;
                 if (we > ws) {
-                    svx0 = rec->x + x_for_byte_prefix(g_draw_dc ? g_draw_dc : g_memdc,
-                        rec->text, rec->len, ws);
-                    svx1 = rec->x + x_for_byte_prefix(g_draw_dc ? g_draw_dc : g_memdc,
-                        rec->text, rec->len, we);
+                    svx0 = rec->x + get_x_for_char_index(rec, utf8_to_utf16(rec->text, ws));
+                    svx1 = rec->x + get_x_for_char_index(rec, utf8_to_utf16(rec->text, we));
                 } else {
                     svx0 = rec->x; svx1 = rec->x + rec->w;
                 }
@@ -3444,19 +3510,17 @@ static void mouse_drag_at(float vx, float vy) {
             if (drag_doc_x >= rec->x && drag_doc_x <= rec->x + rec->w &&
                 drag_doc_y >= rec->doc_y && drag_doc_y <= rec->doc_y + rec->h) {
                 float mid_y = rec->doc_y + rec->h * 0.5f;
-                HDC dc = g_draw_dc ? g_draw_dc : g_memdc;
-                int u16 = byte_index_at_x(dc, rec->text, rec->len, rec->w, drag_doc_x - rec->x);
-                int b = utf16_to_utf8(rec->text, rec->len, u16);
+                int b = get_char_index_at_x(rec, drag_doc_x - rec->x);
                 if (drag_doc_x < g_sel_ax) {
                     int ws = word_start_in_bytes(rec->text, rec->len, b);
-                    float svx = rec->x + x_for_byte_prefix(dc, rec->text, rec->len, ws);
+                    float svx = rec->x + get_x_for_char_index(rec, utf8_to_utf16(rec->text, ws));
                     g_sel_ex = svx + scroll_block_offset(scroll_block_at_point(svx, vy), NULL);
                     g_sel_ey = mid_y;
                 } else {
                     int ws = word_start_in_bytes(rec->text, rec->len, b);
                     int we = word_end_in_bytes(rec->text, rec->len, b);
                     if (we > ws) {
-                        float svx = rec->x + x_for_byte_prefix(dc, rec->text, rec->len, we);
+                        float svx = rec->x + get_x_for_char_index(rec, utf8_to_utf16(rec->text, we));
                         g_sel_ex = svx + scroll_block_offset(scroll_block_at_point(svx, vy), NULL);
                         g_sel_ey = mid_y;
                     }
@@ -3534,24 +3598,13 @@ static void mouse_up_at(float vx, float vy, int clicks) {
                     end_y >= rec->doc_y && end_y <= rec->doc_y + rec->h) {
                     // In-app navigation (#46): section links + non-http(s)
                     // route to Zig; http(s) opens directly.
-                    char lower[8] = {0};
                     int ln = (int)strlen(rec->link_url);
-                    int k = ln < 7 ? ln : 7;
-                    for (int j = 0; j < k; j++) {
-                        char c = rec->link_url[j];
-                        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-                        lower[j] = c;
-                    }
-                    int isHttp = strncmp(lower, "http://", 7) == 0 ||
-                                 strncmp(lower, "https:/", 7) == 0;
-                    if (!isHttp && g_callbacks.on_link) {
-                        g_callbacks.on_link(rec->link_url, ln);
+                    int isHttp = (ln >= 7 && _strnicmp(rec->link_url, "http://", 7) == 0) ||
+                                 (ln >= 8 && _strnicmp(rec->link_url, "https://", 8) == 0);
+                    if (!isHttp) {
+                        if (g_callbacks.on_link) g_callbacks.on_link(rec->link_url, ln);
                     } else {
-                        char tmp[512];
-                        int n = ln < 511 ? ln : 511;
-                        memcpy(tmp, rec->link_url, (size_t)n);
-                        tmp[n] = '\0';
-                        ShellExecuteA(NULL, "open", tmp, NULL, NULL, SW_SHOWNORMAL);
+                        platform_open_url_external(rec->link_url, ln);
                     }
                     mark_link_visited(rec->link_url);
                     break;
@@ -4480,6 +4533,7 @@ int platform_render_select_drag_png(const char* output_path, int width, int heig
 #define PLUGIN_MAX_INFLIGHT 8
 static HANDLE plugin_proc[PLUGIN_MAX_INFLIGHT] = { 0 };
 static unsigned long long plugin_start_ft[PLUGIN_MAX_INFLIGHT];
+static ULONGLONG plugin_start_ms[PLUGIN_MAX_INFLIGHT];
 static char plugin_src[PLUGIN_MAX_INFLIGHT][512];
 static char plugin_out[PLUGIN_MAX_INFLIGHT][512];
 #define PLUGIN_HIST 16
@@ -4504,37 +4558,30 @@ int pluginOutcomeFor(const char* outfile) {
             return plugin_hist_ok[i];
     return -1;
 }
-static unsigned long long file_mtime_100ns(const char* path) {
-    char npath[2048];
-    if (normalize_path(path, (int)strlen(path), npath, (int)sizeof(npath)) != 0) return 0;
+static int plugin_out_fresh(const char* path, unsigned long long start_ft) {
     WCHAR w[2048];
-    int wn = utf8_to_wide(npath, (int)strlen(npath), w, 2048);
-    if (wn <= 0 || wn >= 2048) return 0;
+    int wn = utf8_path_to_wide(path, (int)strlen(path), w, 2047);
+    if (wn <= 0) return 0;
     w[wn] = 0;
     WIN32_FILE_ATTRIBUTE_DATA ad;
     if (!GetFileAttributesExW(w, GetFileExInfoStandard, &ad)) return 0;
-    return ((unsigned long long)ad.ftLastWriteTime.dwHighDateTime << 32) |
-           (unsigned long long)ad.ftLastWriteTime.dwLowDateTime;
-}
-static unsigned long long file_size_bytes(const char* path) {
-    char npath[2048];
-    if (normalize_path(path, (int)strlen(path), npath, (int)sizeof(npath)) != 0) return 0;
-    WCHAR w[2048];
-    int wn = utf8_to_wide(npath, (int)strlen(npath), w, 2048);
-    if (wn <= 0 || wn >= 2048) return 0;
-    w[wn] = 0;
-    WIN32_FILE_ATTRIBUTE_DATA ad;
-    if (!GetFileAttributesExW(w, GetFileExInfoStandard, &ad)) return 0;
-    return ((unsigned long long)ad.nFileSizeHigh << 32) | (unsigned long long)ad.nFileSizeLow;
+    if ((ad.nFileSizeHigh | ad.nFileSizeLow) == 0) return 0;
+    unsigned long long mt = ((unsigned long long)ad.ftLastWriteTime.dwHighDateTime << 32) |
+                            (unsigned long long)ad.ftLastWriteTime.dwLowDateTime;
+    return mt >= start_ft;
 }
 static void plugin_unlink(const char* path) {
-    char npath[2048];
-    if (normalize_path(path, (int)strlen(path), npath, (int)sizeof(npath)) != 0) return;
     WCHAR w[2048];
-    int wn = utf8_to_wide(npath, (int)strlen(npath), w, 2048);
-    if (wn <= 0 || wn >= 2048) return;
+    int wn = utf8_path_to_wide(path, (int)strlen(path), w, 2047);
+    if (wn <= 0) return;
     w[wn] = 0;
     DeleteFileW(w);
+}
+static __attribute__((noinline)) HANDLE plugin_open_nul(DWORD access) {
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE h = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           &sa, OPEN_EXISTING, 0, NULL);
+    return h == INVALID_HANDLE_VALUE ? NULL : h;
 }
 // Resolve the renderer the way CreateProcess needs it: absolute paths pass
 // through; bare names (the `true` test double, real tools on PATH) resolve
@@ -4570,9 +4617,9 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
         fprintf(stderr, "read: plugin render launch failed: %s\n", renderer);
         return -1;
     }
-    // Embedded quotes in the renderer name are refused (same hostile-path
-    // stance as the shim writers upstream).
-    if (strchr(renderer, '"')) {
+    // Embedded quotes in the renderer name or paths are refused (same
+    // hostile-path stance as the shim writers upstream).
+    if (strchr(renderer, '"') || strchr(srcfile, '"') || strchr(outfile, '"')) {
         fprintf(stderr, "read: plugin render launch failed: %s\n", renderer);
         return -1;
     }
@@ -4592,21 +4639,19 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    // Quiet spawn: stdout AND stderr to NUL (same --dump-* purity rule as
-    // the posix_spawn /dev/null redirections on macOS).
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ,
-                                NULL, OPEN_EXISTING, 0, NULL);
-    si.hStdError = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ,
-                               NULL, OPEN_EXISTING, 0, NULL);
-    if (si.hStdOutput == INVALID_HANDLE_VALUE) si.hStdOutput = NULL;
-    if (si.hStdError == INVALID_HANDLE_VALUE) si.hStdError = NULL;
+    // Quiet spawn: stdin/stdout/stderr to inheritable NUL handles (same
+    // --dump-* purity rule as the posix_spawn /dev/null redirections on macOS).
+    si.hStdInput = plugin_open_nul(GENERIC_READ);
+    si.hStdOutput = plugin_open_nul(GENERIC_WRITE);
+    si.hStdError = plugin_open_nul(GENERIC_WRITE);
     memset(&pi, 0, sizeof(pi));
-    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE,
+    LPCWSTR app = (wcschr(rexe, L'\\') || wcschr(rexe, L'/')) ? rexe : NULL;
+    BOOL ok = CreateProcessW(app, cmd, NULL, NULL, TRUE,
                              CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
                              NULL, NULL, &si, &pi);
+    if (si.hStdInput) CloseHandle(si.hStdInput);
     if (si.hStdOutput) CloseHandle(si.hStdOutput);
-    if (si.hStdError && si.hStdError != si.hStdOutput) CloseHandle(si.hStdError);
+    if (si.hStdError) CloseHandle(si.hStdError);
     if (!ok) {
         fprintf(stderr, "read: plugin render launch failed: %s\n", renderer);
         return -1;
@@ -4614,22 +4659,29 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
     CloseHandle(pi.hThread);
     plugin_proc[slot] = pi.hProcess;
     plugin_start_ft[slot] = start;
+    plugin_start_ms[slot] = GetTickCount64();
     plugin_copy512(plugin_src[slot], srcfile);
     plugin_copy512(plugin_out[slot], outfile);
     return 1;
 }
 int pollPluginCompletions(void) {
     int drained = 0;
+    ULONGLONG now_ms = GetTickCount64();
     for (int i = 0; i < PLUGIN_MAX_INFLIGHT; i++) {
         if (plugin_proc[i] == NULL) continue;
-        if (WaitForSingleObject(plugin_proc[i], 0) != WAIT_OBJECT_0) continue;
+        int timed_out = 0;
+        if (WaitForSingleObject(plugin_proc[i], 0) != WAIT_OBJECT_0) {
+            if (now_ms - plugin_start_ms[i] < 30000ULL) continue;
+            TerminateProcess(plugin_proc[i], 1);
+            WaitForSingleObject(plugin_proc[i], 100);
+            timed_out = 1;
+        }
         DWORD code = 1;
-        GetExitCodeProcess(plugin_proc[i], &code);
+        if (!timed_out) GetExitCodeProcess(plugin_proc[i], &code);
         CloseHandle(plugin_proc[i]);
         plugin_proc[i] = NULL;
-        int ok = (code == 0) &&
-            file_size_bytes(plugin_out[i]) > 0 &&
-            file_mtime_100ns(plugin_out[i]) >= plugin_start_ft[i];
+        int ok = !timed_out && (code == 0) &&
+            plugin_out_fresh(plugin_out[i], plugin_start_ft[i]);
         if (!ok) fprintf(stderr, "read: plugin render failed out=%s\n", plugin_out[i]);
         plugin_hist_record(plugin_out[i], ok);
         drained++;

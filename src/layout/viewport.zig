@@ -1836,7 +1836,7 @@ pub fn flowSpans(
     // path, so wrapped heights match bit-for-bit.
     if (style.line_break) {
         advanceRow(pen, ctx.line_h);
-        pen.x = ctx.start_x;
+        pen.x = if (ctx.rtl) ctx.start_x + ctx.max_w else ctx.start_x;
         return;
     }
     // Out-of-subset tags stay pill-free muted mono (issue #40 fallback):
@@ -1894,11 +1894,17 @@ fn flowCodeSpan(
     // check (issue #316): the pill's left edge then starts exactly where
     // the preceding word space ends instead of eating into it.
     const box_w = total + inline_code_pad_x * 2.0;
-    if (pen.x + box_w > ctx.start_x + ctx.max_w and pen.x > ctx.start_x) {
+    const right_x = ctx.start_x + ctx.max_w;
+    if (ctx.rtl) {
+        if (pen.x - box_w < ctx.start_x and pen.x < right_x) {
+            advanceRow(pen, ctx.line_h);
+            pen.x = right_x;
+        }
+    } else if (pen.x + box_w > right_x and pen.x > ctx.start_x) {
         advanceRow(pen, ctx.line_h);
         pen.x = ctx.start_x;
     }
-    pen.x += inline_code_pad_x;
+    const pill_x = if (ctx.rtl) pen.x - box_w else pen.x;
 
     const can_emit = rowBottom(pen.*, ctx.line_h) >= 0 and pen.y <= ctx.vp_bottom and
         ctx.cmd_count.* < ctx.commands_out.len;
@@ -1912,7 +1918,7 @@ fn flowCodeSpan(
         ctx.commands_out[ctx.cmd_count.*] = .{
             .kind = .inline_code_bg,
             .rect = .{
-                .x = pen.x - inline_code_pad_x,
+                .x = pill_x,
                 .y = baseline + fs * inline_code_pill_below_em - pill_h,
                 .w = box_w,
                 .h = pill_h,
@@ -1922,10 +1928,11 @@ fn flowCodeSpan(
         ctx.cmd_count.* += 1;
     }
 
+    var text_x = pill_x + inline_code_pad_x;
     i = 0;
     while (i < span_text.len) {
         if (span_text[i] == ' ') {
-            pen.x += space_w;
+            text_x += space_w;
             i += 1;
             continue;
         }
@@ -1943,7 +1950,7 @@ fn flowCodeSpan(
             const run_y = pen.y + (ctx.font_size - fs) * 0.85;
             ctx.commands_out[ctx.cmd_count.*] = .{
                 .kind = .text_run,
-                .rect = .{ .x = pen.x, .y = run_y, .w = word_w, .h = ctx.line_h },
+                .rect = .{ .x = text_x, .y = run_y, .w = word_w, .h = ctx.line_h },
                 .color = span_color,
                 .text = word,
                 .font_size = fs,
@@ -1952,11 +1959,15 @@ fn flowCodeSpan(
             };
             ctx.cmd_count.* += 1;
         }
-        pen.x += word_w;
+        text_x += word_w;
     }
-    // Trailing pad reserves the pill's right pad in the pen (issue #103):
-    // unconditional, so measure and render passes agree bit-for-bit.
-    pen.x += inline_code_pad_x;
+    // Advance pen across the full pill box (leading pad + text + trailing
+    // pad): unconditional, so measure and render passes agree bit-for-bit.
+    if (ctx.rtl) {
+        pen.x -= box_w;
+    } else {
+        pen.x += box_w;
+    }
 }
 
 test "design #23: inline code pill geometry + atomic wrap" {
@@ -2085,9 +2096,13 @@ pub const MathBoxCacheEntry = struct {
     display: bool = false,
     // Refusals latch as the zero-area box mathBoxQuery never emits (it
     // nulls w <= 0 or above + below <= 0), so no separate fail bit: a hit
-    // with a zero-area box is a latched refusal. `hit` doubles as the
-    // valid flag; reset clears it.
+    // with a zero-area box is a latched refusal. `err_offset` latches the
+    // typed-error byte offset captured on refusal so warm frames never
+    // lose error marks when >=2 invalid formulas overwrite the engine's
+    // single last-error latch. `hit` doubles as the valid flag; reset clears it.
     box: MathBox = .{ .w = 0, .above = 0, .below = 0, .font_px = 0, .display = false },
+    err_offset: ?u32 = null,
+    err_valid: bool = false,
     hit: bool = false,
 };
 pub const MathBoxCache = [MATH_BOX_CACHE_LEN]MathBoxCacheEntry;
@@ -2114,32 +2129,88 @@ fn mathBox(tex: []const u8, display: bool, font_px: f32, size_fn: ?MathSizeFn) ?
 /// direct-mapped slot — refusals latch as the zero-area box below, so a
 /// repeatedly refused formula pays one FFI refusal per table cycle, not
 /// per frame.
+fn mathBoxCacheIndex(tex: []const u8, display: bool, font_px: f32) usize {
+    const key = @intFromPtr(tex.ptr);
+    var h: usize = key ^ (tex.len *% 0x9E3779B97F4A7C15) ^ @as(usize, @as(u32, @bitCast(font_px)));
+    if (display) h ^= 0xA24BAED4963EE407;
+    return h % MATH_BOX_CACHE_LEN;
+}
+
 fn mathBoxCached(tex: []const u8, display: bool, font_px: f32, size_fn: ?MathSizeFn, cache: ?*MathBoxCache) ?MathBox {
+    return mathBoxCachedEx(tex, display, font_px, size_fn, null, cache, null);
+}
+
+fn mathBoxCachedEx(
+    tex: []const u8,
+    display: bool,
+    font_px: f32,
+    size_fn: ?MathSizeFn,
+    err_fn: ?MathErrorFn,
+    cache: ?*MathBoxCache,
+    err_out: ?*?u32,
+) ?MathBox {
+    if (err_out) |eo| eo.* = null;
     const q = size_fn orelse return null;
     if (comptime math_stub) return null;
     if (tex.len == 0 or tex.len > 65536 or font_px <= 0) return null;
-    const tab = cache orelse return mathBoxQuery(tex, display, font_px, q);
+    const tab = cache orelse {
+        const got = mathBoxQuery(tex, display, font_px, q);
+        if (got == null) {
+            if (err_out) |eo| eo.* = mathErrorOffset(tex, display, err_fn);
+        }
+        return got;
+    };
     const key = @intFromPtr(tex.ptr);
-    // Direct-mapped by slice identity: cheap hash over ptr/len/px/flag.
-    var h: usize = key ^ (tex.len *% 0x9E3779B97F4A7C15) ^ @as(usize, @as(u32, @bitCast(font_px)));
-    if (display) h ^= 0xA24BAED4963EE407;
-    const slot = tab[@as(usize, h) % MATH_BOX_CACHE_LEN];
+    const idx = mathBoxCacheIndex(tex, display, font_px);
+    const slot = tab[idx];
     if (slot.hit and slot.tex_ptr == key and slot.tex_len == tex.len and slot.font_px == font_px and slot.display == display) {
         // Zero-area box is the latched refusal (mathBoxQuery never emits
-        // one); nonzero boxes replay bitwise-identically.
-        if (slot.box.w <= 0 or slot.box.above + slot.box.below <= 0) return null;
-        return slot.box;
+        // one); nonzero boxes replay bitwise-identically. If the refusal
+        // was latched without err_fn and a caller now supplies err_fn,
+        // re-query once so the typed error offset is captured.
+        if (slot.box.w <= 0 or slot.box.above + slot.box.below <= 0) {
+            if (err_fn == null or slot.err_valid) {
+                if (err_out) |eo| eo.* = slot.err_offset;
+                return null;
+            }
+        } else {
+            return slot.box;
+        }
     }
     const got = mathBoxQuery(tex, display, font_px, q);
-    tab[@as(usize, h) % MATH_BOX_CACHE_LEN] = .{
+    const off: ?u32 = if (got == null and err_fn != null) mathErrorOffset(tex, display, err_fn) else null;
+    if (err_out) |eo| eo.* = off;
+    tab[idx] = .{
         .tex_ptr = key,
         .tex_len = tex.len,
         .font_px = font_px,
         .display = display,
         .box = got orelse .{ .w = 0, .above = 0, .below = 0, .font_px = 0, .display = false },
+        .err_offset = off,
+        .err_valid = (got == null and err_fn != null),
         .hit = true,
     };
     return got;
+}
+
+fn mathErrorOffsetCached(
+    tex: []const u8,
+    display: bool,
+    font_px: f32,
+    err_fn: ?MathErrorFn,
+    cache: ?*MathBoxCache,
+) ?u32 {
+    if (comptime math_stub) return null;
+    if (cache) |tab| {
+        if (tex.len > 0 and tex.len <= 65536 and font_px > 0) {
+            const key = @intFromPtr(tex.ptr);
+            const slot = tab[mathBoxCacheIndex(tex, display, font_px)];
+            if (slot.hit and slot.tex_ptr == key and slot.tex_len == tex.len and slot.font_px == font_px and slot.display == display and slot.err_valid) {
+                return slot.err_offset;
+            }
+        }
+    }
+    return mathErrorOffset(tex, display, err_fn);
 }
 
 /// One raw FFI math-box query: the old mathBox body, uncached. Shared by
@@ -2184,11 +2255,12 @@ fn flowMathSpan(island: []const u8, display: bool, pen: *FlowPen, ctx: FlowCtx) 
         flowSpans(island, .{}, null, pen, ctx, false);
         return;
     };
-    const box = mathBoxCached(tex, display, ctx.font_size, ctx.math_size_fn, ctx.math_box_cache) orelse {
+    var cached_err: ?u32 = null;
+    const box = mathBoxCachedEx(tex, display, ctx.font_size, ctx.math_size_fn, ctx.math_error_fn, ctx.math_box_cache, &cached_err) orelse {
         // Typed-error mark (issue #377): the accent byte names the failure
         // position; untyped failures flow plainly as before.
         if (comptime !math_stub) {
-            if (mathErrorOffset(tex, display, ctx.math_error_fn)) |off| {
+            if (cached_err) |off| {
                 const base: usize = @intFromPtr(tex.ptr) - @intFromPtr(island.ptr);
                 flowLiteralWithMark(island, base + off, pen, ctx);
                 return;
@@ -2307,7 +2379,7 @@ fn mathBlockGeom(ux: *UnitCx, i: usize, base_x: f32, bw: f32) ?MathBlockGeom {
 /// reach this path: they stay in the text flow via flowMathSpan.
 fn flowMathDisplay(tex: []const u8, pen: *FlowPen, ctx: FlowCtx) bool {
     const box = mathBoxCached(tex, true, ctx.font_size, ctx.math_size_fn, ctx.math_box_cache) orelse return false;
-    if (pen.x > ctx.start_x or (ctx.rtl and pen.x < ctx.start_x + ctx.max_w)) {
+    if (if (ctx.rtl) pen.x < ctx.start_x + ctx.max_w else pen.x > ctx.start_x) {
         advanceRow(pen, ctx.line_h);
         pen.x = if (ctx.rtl) ctx.start_x + ctx.max_w else ctx.start_x;
     }
@@ -5144,7 +5216,7 @@ fn mathFenceGeom(
     if (!math_detect.isMathFenceToken(tok)) return null;
     // No empty-source guard: mathBox nulls it below.
     const tex = plugin_cache.fenceSource(bytes, lines, i);
-    const box = mathBoxCached(tex, true, config.base_font_size, config.math_size_fn, config.math_box_cache) orelse return null;
+    const box = mathBoxCachedEx(tex, true, config.base_font_size, config.math_size_fn, config.math_error_fn, config.math_box_cache, null) orelse return null;
     const fit = fitMathBox(box, content_width);
     return .{ .tex = tex, .box = fit, .x = content_x + (content_width - fit.w) / 2.0 };
 }
@@ -5481,7 +5553,7 @@ pub fn renderViewportCore(
                 }
 
                 // Maximum horizontal scroll: right side aligned with right end of text line
-                const max_scroll_x = @max(0.0, max_code_line_w - content_width + 16.0);
+                const max_scroll_x = @max(0.0, max_code_line_w - fence_card_w + 16.0);
                 const cur_scroll_x = if (block_id < config.block_scroll_x.len)
                     std.math.clamp(config.block_scroll_x[block_id], 0.0, max_scroll_x)
                 else
@@ -5557,7 +5629,7 @@ pub fn renderViewportCore(
                     if (math_detect.isMathFenceToken(highlight.fenceToken(fence_line))) {
                         // No empty-source guard: mathErrorOffset nulls it.
                         const ftex = plugin_cache.fenceSource(bytes, lines, i);
-                        if (mathErrorOffset(ftex, true, config.math_error_fn)) |foff| {
+                        if (mathErrorOffsetCached(ftex, true, config.base_font_size, config.math_error_fn, config.math_box_cache)) |foff| {
                             var fr = i + 1;
                             while (fr < scan_i) : (fr += 1) {
                                 const rstart = lines[fr].offset - lines[i + 1].offset;
@@ -11168,4 +11240,161 @@ test "inline: linked image flows alt text, never raw markup" {
         }
     }
     try std.testing.expect(saw_alt_link);
+}
+
+test "RTL flow: <br>, inline code pill, and display math anchor on right edge" {
+    var cmds: [32]DrawCommand = undefined;
+    var n: usize = 0;
+    const start_x: f32 = 40.0;
+    const max_w: f32 = 200.0;
+    const right_x: f32 = start_x + max_w;
+    const ctx = FlowCtx{
+        .font_size = 17.0,
+        .line_h = 28.0,
+        .default_color = Theme.dark.text,
+        .accent_color = Theme.dark.accent,
+        .code_bg = Theme.dark.code_bg,
+        .code_border = Theme.dark.code_border,
+        .muted = Theme.dark.muted,
+        .mark_color = Theme.dark.mark_bg,
+        .start_x = start_x,
+        .max_w = max_w,
+        .vp_bottom = 600.0,
+        .rtl = true,
+        .commands_out = &cmds,
+        .cmd_count = &n,
+    };
+
+    // 1. <br> resets pen.x to right edge in RTL.
+    var pen = FlowPen{ .x = 120.0, .y = 10.0 };
+    flowSpans("", .{ .line_break = true }, null, &pen, ctx, false);
+    try std.testing.expectApproxEqAbs(right_x, pen.x, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 38.0), pen.y, 0.01);
+
+    // 2. Inline code pill in RTL places pill at [pen.x - box_w, pen.x] and
+    //    flows code words LTR inside the pill; wraps cleanly to right_x.
+    n = 0;
+    pen = .{ .x = right_x, .y = 0.0 };
+    flowCodeSpan("foo bar", .{ .code = true }, null, &pen, ctx);
+    try std.testing.expect(n >= 3);
+    try std.testing.expectEqual(DrawCommandKind.inline_code_bg, cmds[0].kind);
+    const pill = cmds[0].rect;
+    try std.testing.expectApproxEqAbs(right_x - pill.w, pill.x, 0.01);
+    try std.testing.expectApproxEqAbs(pill.x, pen.x, 0.01);
+    // Words inside the code pill flow LTR: "foo" is to the left of "bar".
+    try std.testing.expectEqual(DrawCommandKind.text_run, cmds[1].kind);
+    try std.testing.expectEqual(DrawCommandKind.text_run, cmds[2].kind);
+    try std.testing.expect(cmds[1].rect.x < cmds[2].rect.x);
+    try std.testing.expectApproxEqAbs(pill.x + inline_code_pad_x, cmds[1].rect.x, 0.01);
+
+    // Narrow remaining space triggers RTL wrap to next row at right_x.
+    n = 0;
+    pen = .{ .x = start_x + 10.0, .y = 0.0 };
+    flowCodeSpan("foo bar", .{ .code = true }, null, &pen, ctx);
+    try std.testing.expectApproxEqAbs(@as(f32, 28.0), pen.y, 0.01);
+    try std.testing.expectApproxEqAbs(right_x - cmds[0].rect.w, cmds[0].rect.x, 0.01);
+
+    // 3. flowMathDisplay in RTL does NOT insert a spurious blank row when
+    //    pen.x is already at right_x, and DOES advance when pen.x < right_x.
+    if (comptime !math_stub) {
+        const Mock = struct {
+            fn size(_: [*]const u8, _: c_int, _: c_int, _: f32, w: *f32, ab: *f32, bl: *f32) callconv(.c) c_int {
+                w.* = 60.0;
+                ab.* = 12.0;
+                bl.* = 4.0;
+                return 0;
+            }
+        };
+        var mctx = ctx;
+        mctx.math_size_fn = Mock.size;
+        n = 0;
+        pen = .{ .x = right_x, .y = 0.0 };
+        try std.testing.expect(flowMathDisplay("x", &pen, mctx));
+        try std.testing.expectEqual(@as(usize, 1), n);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), cmds[0].rect.y, 0.01);
+        try std.testing.expectApproxEqAbs(right_x, pen.x, 0.01);
+
+        n = 0;
+        pen = .{ .x = right_x - 20.0, .y = 0.0 };
+        try std.testing.expect(flowMathDisplay("x", &pen, mctx));
+        try std.testing.expectEqual(@as(usize, 1), n);
+        try std.testing.expectApproxEqAbs(@as(f32, 28.0), cmds[0].rect.y, 0.01);
+    }
+}
+
+test "nested in-item fenced code max_scroll_x uses fence_card_w" {
+    // A fenced code block nested inside a list item has a narrower card
+    // (`fence_card_w < content_width`), so a line wider than `fence_card_w`
+    // but narrower than `content_width` must still register positive max_scroll_x.
+    const doc = "- item\n\n  ```text\n  01234567890123456789012345678901234567890123456789\n  ```\n";
+    var lines_buf: [16]simd.Line = undefined;
+    var in_fence: simd.FenceState = .{};
+    const lc = simd.scanLines(doc, &lines_buf, &in_fence);
+    promoteNestedFences(doc, lines_buf[0..lc]);
+    var cmds: [128]DrawCommand = undefined;
+    const n = layoutViewport(doc, lines_buf[0..lc], &.{
+        .window_width = 500.0,
+        .window_height = 600.0,
+        .scroll_y = 0.0,
+    }, &cmds);
+    var card_w: f32 = 0;
+    var reg_max_scroll: ?f32 = null;
+    for (cmds[0..n]) |cmd| {
+        if (cmd.kind == .code_block_bg) card_w = cmd.rect.w;
+        if (cmd.kind == .register_scrollable_block) reg_max_scroll = cmd.max_scroll_x;
+    }
+    try std.testing.expect(card_w > 0);
+    const max_sx = reg_max_scroll orelse return error.MissingScrollableBlock;
+    // 50 chars * (17 * 0.88 * 0.60) = 448.8px; card_w is < 452px on a 500px window.
+    const line_w: f32 = 50.0 * (17.0 * 0.88 * 0.60);
+    const want = @max(0.0, line_w - card_w + 16.0);
+    try std.testing.expect(want > 0);
+    try std.testing.expectApproxEqAbs(want, max_sx, 0.5);
+}
+
+test "math-box memo preserves typed error offsets across warm frames" {
+    if (comptime math_stub) return;
+    const Mock = struct {
+        var last_ptr: usize = 0;
+        var last_len: usize = 0;
+        var last_off: u32 = 0;
+        var queries: u32 = 0;
+        fn size(tex: [*]const u8, len: c_int, _: c_int, _: f32, _: *f32, _: *f32, _: *f32) callconv(.c) c_int {
+            queries += 1;
+            last_ptr = @intFromPtr(tex);
+            last_len = @intCast(len);
+            last_off = if (len > 0 and tex[0] == 'a') 1 else 2;
+            return 2;
+        }
+        fn err(tex: [*]const u8, len: c_int, _: c_int, off_out: *u32, code_out: *c_int) callconv(.c) c_int {
+            if (@intFromPtr(tex) == last_ptr and @as(usize, @intCast(len)) == last_len) {
+                off_out.* = last_off;
+                code_out.* = 2;
+                return 1;
+            }
+            return 0;
+        }
+    };
+    const doc = "a_bad_1 b_bad_22";
+    const f1 = doc[0..7];
+    const f2 = doc[8..16];
+    var cache: MathBoxCache = undefined;
+    mathBoxCacheReset(&cache);
+    Mock.queries = 0;
+    // Cold frame: both invalid formulas query and latch their distinct offsets.
+    var e1: ?u32 = null;
+    var e2: ?u32 = null;
+    try std.testing.expect(mathBoxCachedEx(f1, false, 17.0, Mock.size, Mock.err, &cache, &e1) == null);
+    try std.testing.expect(mathBoxCachedEx(f2, false, 17.0, Mock.size, Mock.err, &cache, &e2) == null);
+    try std.testing.expectEqual(@as(?u32, 1), e1);
+    try std.testing.expectEqual(@as(?u32, 2), e2);
+    try std.testing.expectEqual(@as(u32, 2), Mock.queries);
+    // Warm frame: last-error latch holds f2, but f1 still gets its cached offset 1!
+    e1 = null;
+    e2 = null;
+    try std.testing.expect(mathBoxCachedEx(f1, false, 17.0, Mock.size, Mock.err, &cache, &e1) == null);
+    try std.testing.expect(mathBoxCachedEx(f2, false, 17.0, Mock.size, Mock.err, &cache, &e2) == null);
+    try std.testing.expectEqual(@as(?u32, 1), e1);
+    try std.testing.expectEqual(@as(?u32, 2), e2);
+    try std.testing.expectEqual(@as(u32, 2), Mock.queries);
 }

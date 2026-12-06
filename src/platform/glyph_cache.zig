@@ -298,19 +298,14 @@ pub fn mathBlitDest(x: f32, y_top: f32, w_px: f32, h_px: f32, scale: f32) MathBl
 /// Fill-color batch identity for one text run. Opaque to callers (equality
 /// only): same group => one primed fill color covers both runs.
 pub const ColorGroup = struct {
-    opaque_rgb: u24,
-    alpha: u8, // 255 = opaque fast path; anything else keys distinctly
+    rgba: u32,
 
     pub fn init(r: u8, g: u8, b: u8, a: u8) ColorGroup {
-        if (a == 255) return .{ .opaque_rgb = @as(u24, r) << 16 | @as(u24, g) << 8 | b, .alpha = 255 };
-        // Translucent: fold the bytes (same xor-fold as run_color_group in
-        // macos.m) so distinct (r,g,b,a) tuples never share a group.
-        const fold: u8 = r ^ g ^ b ^ a;
-        return .{ .opaque_rgb = @as(u24, fold) << 16 | @as(u24, a) << 8 | 0x01, .alpha = a };
+        return .{ .rgba = (@as(u32, r) << 24) | (@as(u32, g) << 16) | (@as(u32, b) << 8) | a };
     }
 
     pub fn eql(self: ColorGroup, other: ColorGroup) bool {
-        return self.opaque_rgb == other.opaque_rgb and self.alpha == other.alpha;
+        return self.rgba == other.rgba;
     }
 };
 
@@ -365,6 +360,11 @@ test "gpu batching: opaque grouping is RGB-identity (issue #389)" {
     try std.testing.expect(a.eql(b));
     const c = ColorGroup.init(18, 18, 19, 255);
     try std.testing.expect(!a.eql(c));
+    // Translucent colors with identical XOR-fold must still be distinct.
+    const t1 = ColorGroup.init(10, 20, 30, 128);
+    const t2 = ColorGroup.init(20, 10, 30, 128);
+    try std.testing.expect(!t1.eql(t2));
+    try std.testing.expect(t1.eql(ColorGroup.init(10, 20, 30, 128)));
 }
 
 test "gpu batching: masked blit is clip-parity safe only at native scale (issue #389)" {

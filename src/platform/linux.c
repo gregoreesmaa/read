@@ -43,7 +43,7 @@
 // Callbacks (mirrors PlatformCallbacks in bridge.zig / platform.h)
 // ---------------------------------------------------------------------------
 typedef struct {
-    void (*on_scroll)(float delta_x, float delta_y, int hovered_block_id, int precise);
+    void (*on_scroll)(float delta_x, float delta_y, int hovered_block_id, int precise, double event_ms);
     void (*on_resize)(int width, int height);
     void (*on_key)(int key_code, int hovered_block_id);
     void (*on_draw)(int width, int height);
@@ -1598,7 +1598,11 @@ static int decode_png_libpng(const char* path, unsigned char** out_px, int* out_
     if (png == 0) { fclose(f); return 0; }
     png_infop info = png_create_info_struct(png);
     if (info == 0) { png_destroy_read_struct(&png, 0, 0); fclose(f); return 0; }
+    png_bytep* volatile rows = NULL;
+    unsigned char* volatile px = NULL;
     if (setjmp(png_jmpbuf(png))) {
+        free(rows);
+        free(px);
         png_destroy_read_struct(&png, &info, 0);
         fclose(f);
         return 0;
@@ -1622,10 +1626,10 @@ static int decode_png_libpng(const char* path, unsigned char** out_px, int* out_
     png_set_strip_alpha(png); // composite over placeholder bg at draw time is out of scope v1: opaque
     png_set_add_alpha(png, 0xFF, PNG_FILLER_AFTER);
     png_read_update_info(png, info);
-    png_bytep* rows = (png_bytep*)malloc(sizeof(png_bytep) * h);
+    rows = (png_bytep*)malloc(sizeof(png_bytep) * h);
     if (rows == 0) { png_destroy_read_struct(&png, &info, 0); fclose(f); return 0; }
     size_t stride = (size_t)w * 4;
-    unsigned char* px = (unsigned char*)malloc(stride * h);
+    px = (unsigned char*)malloc(stride * h);
     if (px == 0) { free(rows); png_destroy_read_struct(&png, &info, 0); fclose(f); return 0; }
     for (png_uint_32 y = 0; y < h; y++) rows[y] = px + (size_t)y * stride;
     png_read_image(png, rows);
@@ -1948,7 +1952,16 @@ void platform_draw_image(const char* url, int url_len, float x, float y, float w
     g_canvas_px = saved_px; g_win_w = saved_w; g_win_h = saved_h;
 }
 
+static void image_cache_clear(void) {
+    for (int i = 0; i < g_image_cache_count; i++) {
+        free(g_image_cache[i].px);
+        g_image_cache[i].px = NULL;
+    }
+    g_image_cache_count = 0;
+}
+
 void platform_set_document_dir(const char* path, int path_len) {
+    image_cache_clear();
     g_doc_dir[0] = '\0';
     if (path == 0 || path_len <= 0) return;
     int end = path_len;
@@ -2351,9 +2364,26 @@ static void paint_find_bar(void) {
     g_canvas_px = saved_px; g_win_w = saved_w; g_win_h = saved_h;
 }
 
+static int has_prefix_ci(const char* s, int len, const char* prefix) {
+    int i = 0;
+    while (prefix[i] != '\0') {
+        if (i >= len) return 0;
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+        if (c != prefix[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
 // External link opener (#46): xdg-open via posix_spawnp (never blocks).
 void platform_open_url_external(const char* url, int url_len) {
     if (url == 0 || url_len <= 0) return;
+    if (!has_prefix_ci(url, url_len, "http://") &&
+        !has_prefix_ci(url, url_len, "https://") &&
+        !has_prefix_ci(url, url_len, "mailto:")) {
+        return;
+    }
     char buf[2048];
     if (url_len >= (int)sizeof(buf)) return;
     memcpy(buf, url, (size_t)url_len);
@@ -2403,19 +2433,29 @@ static void do_draw(void) {
     paint_find_bar();
     g_draw_px = NULL;
     // Overshoot translate: shift the flushed image by g_overshoot rows.
-    if (g_overshoot != 0.0f && g_gc) {
-        int dy = (int)g_overshoot;
-        XCopyArea(g_dpy, g_win, g_win, g_gc, 0, 0,
-                  (unsigned)g_win_w, (unsigned)g_win_h, 0, dy);
-        // Uncovered strip: repaint background color via X.
-        unsigned long bg = (g_synced_theme_dark == 0) ? 0xFAFAFA : 0x121212;
-        XSetForeground(g_dpy, g_gc, bg);
-        if (dy > 0) XFillRectangle(g_dpy, g_win, g_gc, 0, 0, (unsigned)g_win_w, (unsigned)dy);
-        else XFillRectangle(g_dpy, g_win, g_gc, 0, g_win_h + dy, (unsigned)g_win_w, (unsigned)(-dy));
-    }
     if (g_canvas && g_gc) {
-        XPutImage(g_dpy, g_win, g_gc, g_canvas, 0, 0, 0, 0,
-                  (unsigned)g_win_w, (unsigned)g_win_h);
+        int dy = (int)g_overshoot;
+        if (dy != 0) {
+            int ady = dy < 0 ? -dy : dy;
+            if (ady < g_win_h) {
+                XPutImage(g_dpy, g_win, g_gc, g_canvas,
+                          0, dy < 0 ? ady : 0,
+                          0, dy > 0 ? dy : 0,
+                          (unsigned)g_win_w, (unsigned)(g_win_h - ady));
+            }
+            // Uncovered strip: repaint background color via X.
+            unsigned long bg = (g_synced_theme_dark == 0) ? 0xFAFAFA : 0x121212;
+            XSetForeground(g_dpy, g_gc, bg);
+            int strip_h = ady < g_win_h ? ady : g_win_h;
+            if (dy > 0) {
+                XFillRectangle(g_dpy, g_win, g_gc, 0, 0, (unsigned)g_win_w, (unsigned)strip_h);
+            } else {
+                XFillRectangle(g_dpy, g_win, g_gc, 0, g_win_h - strip_h, (unsigned)g_win_w, (unsigned)strip_h);
+            }
+        } else {
+            XPutImage(g_dpy, g_win, g_gc, g_canvas, 0, 0, 0, 0,
+                      (unsigned)g_win_w, (unsigned)g_win_h);
+        }
     }
     XFlush(g_dpy);
     g_dirty_valid = 0;
@@ -2523,26 +2563,25 @@ static void handle_key_press(XKeyEvent* kev) {
         char cbuf[16];
         KeySym k2 = 0;
         XLookupString(kev, cbuf, (int)sizeof(cbuf), &k2, NULL);
-        char c = cbuf[0];
-        if (c == 'j' || c == 'J') {
+        if (k2 == XK_j || k2 == XK_J) {
             if (g_callbacks.on_outline_open) g_callbacks.on_outline_open();
             return;
         }
-        if (c == 'c' || c == 'C') { copy_selection_to_clipboard(); return; }
-        if (c == 'a' || c == 'A') {
+        if (k2 == XK_c || k2 == XK_C) { copy_selection_to_clipboard(); return; }
+        if (k2 == XK_a || k2 == XK_A) {
             g_select_all = 1;
             g_has_selection = 1;
             g_selection_mode = 4;
             request_redraw();
             return;
         }
-        if (c == 'o' || c == 'O') {
+        if (k2 == XK_o || k2 == XK_O) {
             // No native Open panel v1: open the CWD default is out of
             // scope; ignore (never silently absorbed: no-op with beep).
             XBell(g_dpy, 50);
             return;
         }
-        if (c == 'f' || c == 'F') { read_find_show(); return; }
+        if (k2 == XK_f || k2 == XK_F) { read_find_show(); return; }
         return; // other Ctrl combos dropped (same as Cmd combos on macos)
     }
     if (key_combo_plain(kev->state) == 0) return;
@@ -2602,7 +2641,7 @@ static void mouse_down(float vx, float vy, int click_count, unsigned button) {
         // Wheel up: 3 lines (~60px), precise (1:1, no smoothing glide).
         if (g_callbacks.on_scroll) {
             int hb = scroll_block_at_point(vx, vy);
-            g_callbacks.on_scroll(0.0f, -60.0f, hb, 1);
+            g_callbacks.on_scroll(0.0f, -60.0f, hb, 1, (double)now_us() / 1000.0);
         }
         request_redraw();
         return;
@@ -2610,7 +2649,7 @@ static void mouse_down(float vx, float vy, int click_count, unsigned button) {
     if (button == 5) {
         if (g_callbacks.on_scroll) {
             int hb = scroll_block_at_point(vx, vy);
-            g_callbacks.on_scroll(0.0f, 60.0f, hb, 1);
+            g_callbacks.on_scroll(0.0f, 60.0f, hb, 1, (double)now_us() / 1000.0);
         }
         request_redraw();
         return;

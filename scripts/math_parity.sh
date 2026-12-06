@@ -31,6 +31,10 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BIN="${1:-$root/zig-out/bin/read-test}"
 if [ ! -x "$BIN" ]; then
+    if [ -n "${CI:-}" ]; then
+        echo "math_parity: FAIL: read-test binary missing in CI ($BIN)" >&2
+        exit 1
+    fi
     echo "math_parity: no read-test binary ($BIN), skipping (Linux portability job)"
     exit 0
 fi
@@ -123,8 +127,10 @@ def png_pixels(path):
     return px
 
 def render(doc, out):
+    env = os.environ.copy()
+    env["READ_LIVE_MATH"] = "1"
     r = subprocess.run([bindir, "--screenshot", out, "--force-scale", "1", doc],
-                       capture_output=True, text=True, timeout=120)
+                       capture_output=True, text=True, timeout=120, env=env)
     if r.returncode != 0:
         raise RuntimeError("render failed: %s" % (r.stderr.strip()[-300:]))
 

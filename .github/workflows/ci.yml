@@ -55,10 +55,10 @@ jobs:
         run: sh scripts/fuzz_parser.sh
       - name: Math test-double (scripted libzatex_test when a zatex checkout is present, issue #378)
         run: sh scripts/math_testdouble.sh
-      - name: Math parity harness (host-parity corpus when vendored, local otherwise, issue #381)
-        run: sh scripts/math_parity.sh ./zig-out/bin/read-test
       - name: Release build
         run: zig build -Doptimize=ReleaseFast
+      - name: Math parity harness (host-parity corpus when vendored, local otherwise, issue #381)
+        run: sh scripts/math_parity.sh ./zig-out/bin/read-test
       - name: Screenshot smoke test (testing binary carries the headless CLI)
         run: ./zig-out/bin/read-test --screenshot /tmp/smoke.png showcase.md && ls -lh /tmp/smoke.png
       - name: Screenshot suite (slim visual regression set)
@@ -215,3 +215,5 @@ jobs:
         env:
           PESIZE: ${{ runner.temp }}/pesize.exe
         run: ./scripts/size_gate.sh zig-out/bin/read.exe
+      - name: Ship/test separation (no hooks in ship binary, see AGENTS.md §1)
+        run: sh scripts/ship_separation.sh ./zig-out/bin/read.exe ./zig-out/bin/read-test.exe showcase.md

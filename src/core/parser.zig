@@ -2323,7 +2323,7 @@ pub fn entityLengthAt(line: []const u8, i: usize) usize {
     if (i >= line.len or line[i] != '&') return 0;
     const semi = simd.findByte(line, i + 1, ';') orelse return 0;
     if (semi - (i + 1) == 0 or semi - (i + 1) > 32) return 0;
-    var tmp: [4]u8 = undefined;
+    var tmp: [8]u8 = undefined;
     const n = decodeEntityAfterAmp(line[i + 1 ..], tmp[0..]);
     if (n == 0) return 0;
     return semi - i + 1;
@@ -2666,4 +2666,12 @@ test "math: display islands, escapes, code wins, crossing pairs die" {
         }
     }
     try std.testing.expect(saw_math);
+}
+
+test "entityLengthAt: decodes 5-byte multi-codepoint entity &ngE;" {
+    const s = "a&ngE;b";
+    try std.testing.expectEqual(@as(usize, 5), entityLengthAt(s, 1));
+    var out: [8]u8 = undefined;
+    const n = decodeEntityAfterAmp(s[2..], &out);
+    try std.testing.expectEqual(@as(usize, 5), n);
 }
