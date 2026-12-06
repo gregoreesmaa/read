@@ -2094,15 +2094,11 @@ pub const MathBoxCacheEntry = struct {
     tex_len: usize = 0,
     font_px: f32 = 0,
     display: bool = false,
-    // Refusals latch as the zero-area box mathBoxQuery never emits (it
-    // nulls w <= 0 or above + below <= 0), so no separate fail bit: a hit
-    // with a zero-area box is a latched refusal. `err_offset` latches the
-    // typed-error byte offset captured on refusal so warm frames never
-    // lose error marks when >=2 invalid formulas overwrite the engine's
-    // single last-error latch. `hit` doubles as the valid flag; reset clears it.
+    // Only successful boxes are latched; refusals are not cached so warm
+    // frames re-query platform_math_size -> platform_math_last_error and
+    // preserve distinct typed-error marks when >=2 invalid formulas exist.
+    // `hit` doubles as the valid flag; reset clears it.
     box: MathBox = .{ .w = 0, .above = 0, .below = 0, .font_px = 0, .display = false },
-    err_offset: ?u32 = null,
-    err_valid: bool = false,
     hit: bool = false,
 };
 pub const MathBoxCache = [MATH_BOX_CACHE_LEN]MathBoxCacheEntry;
@@ -2125,92 +2121,34 @@ fn mathBox(tex: []const u8, display: bool, font_px: f32, size_fn: ?MathSizeFn) ?
 /// the tex slice identity (ptr + len) plus display/px: stable document
 /// slices hit exactly, and a same-slot eviction re-queries rather than
 /// aliasing (the loser re-fills the slot).
-/// Misses (and refused formulas) call through exactly once and fill the
-/// direct-mapped slot — refusals latch as the zero-area box below, so a
-/// repeatedly refused formula pays one FFI refusal per table cycle, not
-/// per frame.
-fn mathBoxCacheIndex(tex: []const u8, display: bool, font_px: f32) usize {
-    const key = @intFromPtr(tex.ptr);
-    var h: usize = key ^ (tex.len *% 0x9E3779B97F4A7C15) ^ @as(usize, @as(u32, @bitCast(font_px)));
-    if (display) h ^= 0xA24BAED4963EE407;
-    return h % MATH_BOX_CACHE_LEN;
-}
-
+/// Misses call through once and latch successful boxes into the
+/// direct-mapped slot; refusals are not latched so warm frames re-query
+/// the engine and keep typed-error offsets intact.
 fn mathBoxCached(tex: []const u8, display: bool, font_px: f32, size_fn: ?MathSizeFn, cache: ?*MathBoxCache) ?MathBox {
-    return mathBoxCachedEx(tex, display, font_px, size_fn, null, cache, null);
-}
-
-fn mathBoxCachedEx(
-    tex: []const u8,
-    display: bool,
-    font_px: f32,
-    size_fn: ?MathSizeFn,
-    err_fn: ?MathErrorFn,
-    cache: ?*MathBoxCache,
-    err_out: ?*?u32,
-) ?MathBox {
-    if (err_out) |eo| eo.* = null;
     const q = size_fn orelse return null;
     if (comptime math_stub) return null;
     if (tex.len == 0 or tex.len > 65536 or font_px <= 0) return null;
-    const tab = cache orelse {
-        const got = mathBoxQuery(tex, display, font_px, q);
-        if (got == null) {
-            if (err_out) |eo| eo.* = mathErrorOffset(tex, display, err_fn);
-        }
-        return got;
-    };
+    const tab = cache orelse return mathBoxQuery(tex, display, font_px, q);
     const key = @intFromPtr(tex.ptr);
-    const idx = mathBoxCacheIndex(tex, display, font_px);
+    var h: usize = key ^ (tex.len *% 0x9E3779B97F4A7C15) ^ @as(usize, @as(u32, @bitCast(font_px)));
+    if (display) h ^= 0xA24BAED4963EE407;
+    const idx = h % MATH_BOX_CACHE_LEN;
     const slot = tab[idx];
     if (slot.hit and slot.tex_ptr == key and slot.tex_len == tex.len and slot.font_px == font_px and slot.display == display) {
-        // Zero-area box is the latched refusal (mathBoxQuery never emits
-        // one); nonzero boxes replay bitwise-identically. If the refusal
-        // was latched without err_fn and a caller now supplies err_fn,
-        // re-query once so the typed error offset is captured.
-        if (slot.box.w <= 0 or slot.box.above + slot.box.below <= 0) {
-            if (err_fn == null or slot.err_valid) {
-                if (err_out) |eo| eo.* = slot.err_offset;
-                return null;
-            }
-        } else {
-            return slot.box;
-        }
+        return slot.box;
     }
     const got = mathBoxQuery(tex, display, font_px, q);
-    const off: ?u32 = if (got == null and err_fn != null) mathErrorOffset(tex, display, err_fn) else null;
-    if (err_out) |eo| eo.* = off;
-    tab[idx] = .{
-        .tex_ptr = key,
-        .tex_len = tex.len,
-        .font_px = font_px,
-        .display = display,
-        .box = got orelse .{ .w = 0, .above = 0, .below = 0, .font_px = 0, .display = false },
-        .err_offset = off,
-        .err_valid = (got == null and err_fn != null),
-        .hit = true,
-    };
-    return got;
-}
-
-fn mathErrorOffsetCached(
-    tex: []const u8,
-    display: bool,
-    font_px: f32,
-    err_fn: ?MathErrorFn,
-    cache: ?*MathBoxCache,
-) ?u32 {
-    if (comptime math_stub) return null;
-    if (cache) |tab| {
-        if (tex.len > 0 and tex.len <= 65536 and font_px > 0) {
-            const key = @intFromPtr(tex.ptr);
-            const slot = tab[mathBoxCacheIndex(tex, display, font_px)];
-            if (slot.hit and slot.tex_ptr == key and slot.tex_len == tex.len and slot.font_px == font_px and slot.display == display and slot.err_valid) {
-                return slot.err_offset;
-            }
-        }
+    if (got) |box| {
+        tab[idx] = .{
+            .tex_ptr = key,
+            .tex_len = tex.len,
+            .font_px = font_px,
+            .display = display,
+            .box = box,
+            .hit = true,
+        };
     }
-    return mathErrorOffset(tex, display, err_fn);
+    return got;
 }
 
 /// One raw FFI math-box query: the old mathBox body, uncached. Shared by
@@ -2255,12 +2193,11 @@ fn flowMathSpan(island: []const u8, display: bool, pen: *FlowPen, ctx: FlowCtx) 
         flowSpans(island, .{}, null, pen, ctx, false);
         return;
     };
-    var cached_err: ?u32 = null;
-    const box = mathBoxCachedEx(tex, display, ctx.font_size, ctx.math_size_fn, ctx.math_error_fn, ctx.math_box_cache, &cached_err) orelse {
+    const box = mathBoxCached(tex, display, ctx.font_size, ctx.math_size_fn, ctx.math_box_cache) orelse {
         // Typed-error mark (issue #377): the accent byte names the failure
         // position; untyped failures flow plainly as before.
         if (comptime !math_stub) {
-            if (cached_err) |off| {
+            if (mathErrorOffset(tex, display, ctx.math_error_fn)) |off| {
                 const base: usize = @intFromPtr(tex.ptr) - @intFromPtr(island.ptr);
                 flowLiteralWithMark(island, base + off, pen, ctx);
                 return;
@@ -5216,7 +5153,7 @@ fn mathFenceGeom(
     if (!math_detect.isMathFenceToken(tok)) return null;
     // No empty-source guard: mathBox nulls it below.
     const tex = plugin_cache.fenceSource(bytes, lines, i);
-    const box = mathBoxCachedEx(tex, true, config.base_font_size, config.math_size_fn, config.math_error_fn, config.math_box_cache, null) orelse return null;
+    const box = mathBoxCached(tex, true, config.base_font_size, config.math_size_fn, config.math_box_cache) orelse return null;
     const fit = fitMathBox(box, content_width);
     return .{ .tex = tex, .box = fit, .x = content_x + (content_width - fit.w) / 2.0 };
 }
@@ -5629,7 +5566,7 @@ pub fn renderViewportCore(
                     if (math_detect.isMathFenceToken(highlight.fenceToken(fence_line))) {
                         // No empty-source guard: mathErrorOffset nulls it.
                         const ftex = plugin_cache.fenceSource(bytes, lines, i);
-                        if (mathErrorOffsetCached(ftex, true, config.base_font_size, config.math_error_fn, config.math_box_cache)) |foff| {
+                        if (mathErrorOffset(ftex, true, config.math_error_fn)) |foff| {
                             var fr = i + 1;
                             while (fr < scan_i) : (fr += 1) {
                                 const rstart = lines[fr].offset - lines[i + 1].offset;
@@ -11092,7 +11029,7 @@ test "energy #385: math-box memo matches direct query, skips repeat FFI" {
     try std.testing.expectEqual(@as(u32, 2), Calls.n);
 }
 
-test "energy #385: math-box memo latches refusals" {
+test "energy #385: math-box memo does not latch refusals" {
     if (comptime core_options.plugin_stub) return;
     const Calls = struct {
         var n: u32 = 0;
@@ -11113,7 +11050,7 @@ test "energy #385: math-box memo latches refusals" {
     Calls.n = 0;
     try std.testing.expect(mathBoxCached("bad", true, 17.0, Calls.size, &cache) == null);
     try std.testing.expect(mathBoxCached("bad", true, 17.0, Calls.size, &cache) == null);
-    try std.testing.expectEqual(@as(u32, 1), Calls.n);
+    try std.testing.expectEqual(@as(u32, 2), Calls.n);
 }
 
 test "energy #385: tokenize memo matches direct call incl. null" {
@@ -11381,20 +11318,20 @@ test "math-box memo preserves typed error offsets across warm frames" {
     var cache: MathBoxCache = undefined;
     mathBoxCacheReset(&cache);
     Mock.queries = 0;
-    // Cold frame: both invalid formulas query and latch their distinct offsets.
-    var e1: ?u32 = null;
-    var e2: ?u32 = null;
-    try std.testing.expect(mathBoxCachedEx(f1, false, 17.0, Mock.size, Mock.err, &cache, &e1) == null);
-    try std.testing.expect(mathBoxCachedEx(f2, false, 17.0, Mock.size, Mock.err, &cache, &e2) == null);
-    try std.testing.expectEqual(@as(?u32, 1), e1);
-    try std.testing.expectEqual(@as(?u32, 2), e2);
+    // Cold frame: both invalid formulas query and report their distinct offsets.
+    try std.testing.expect(mathBoxCached(f1, false, 17.0, Mock.size, &cache) == null);
+    const e1_cold = mathErrorOffset(f1, false, Mock.err);
+    try std.testing.expect(mathBoxCached(f2, false, 17.0, Mock.size, &cache) == null);
+    const e2_cold = mathErrorOffset(f2, false, Mock.err);
+    try std.testing.expectEqual(@as(?u32, 1), e1_cold);
+    try std.testing.expectEqual(@as(?u32, 2), e2_cold);
     try std.testing.expectEqual(@as(u32, 2), Mock.queries);
-    // Warm frame: last-error latch holds f2, but f1 still gets its cached offset 1!
-    e1 = null;
-    e2 = null;
-    try std.testing.expect(mathBoxCachedEx(f1, false, 17.0, Mock.size, Mock.err, &cache, &e1) == null);
-    try std.testing.expect(mathBoxCachedEx(f2, false, 17.0, Mock.size, Mock.err, &cache, &e2) == null);
-    try std.testing.expectEqual(@as(?u32, 1), e1);
-    try std.testing.expectEqual(@as(?u32, 2), e2);
-    try std.testing.expectEqual(@as(u32, 2), Mock.queries);
+    // Warm frame: refusals are not latched, so f1 re-queries and still gets offset 1!
+    try std.testing.expect(mathBoxCached(f1, false, 17.0, Mock.size, &cache) == null);
+    const e1_warm = mathErrorOffset(f1, false, Mock.err);
+    try std.testing.expect(mathBoxCached(f2, false, 17.0, Mock.size, &cache) == null);
+    const e2_warm = mathErrorOffset(f2, false, Mock.err);
+    try std.testing.expectEqual(@as(?u32, 1), e1_warm);
+    try std.testing.expectEqual(@as(?u32, 2), e2_warm);
+    try std.testing.expectEqual(@as(u32, 4), Mock.queries);
 }

@@ -4525,6 +4525,9 @@ int platform_render_select_drag_png(const char* output_path, int width, int heig
 #if READ_PLUGIN_STUB
 #include "win32_plugin_stub.c"
 #else
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
 // Async plugin renderer launcher (issue #323): CreateProcessW port of the
 // macos_plugin.m model — static 8-slot in-flight table (handles), outcome
 // ring (16), 1/0/-1 contract, stdout+stderr to NUL. No threads: the reap
@@ -4540,13 +4543,13 @@ static char plugin_out[PLUGIN_MAX_INFLIGHT][512];
 static char plugin_hist_out[PLUGIN_HIST][512];
 static char plugin_hist_ok[PLUGIN_HIST];
 static int plugin_hist_pos = 0;
-static void plugin_copy512(char dst[512], const char* src) {
+static __attribute__((noinline)) void plugin_copy512(char dst[512], const char* src) {
     size_t n = strlen(src);
     if (n > 511) n = 511;
     memcpy(dst, src, n);
     dst[n] = '\0';
 }
-static void plugin_hist_record(const char* outfile, int ok) {
+static __attribute__((noinline)) void plugin_hist_record(const char* outfile, int ok) {
     plugin_copy512(plugin_hist_out[plugin_hist_pos], outfile);
     plugin_hist_ok[plugin_hist_pos] = (char)ok;
     plugin_hist_pos = (plugin_hist_pos + 1) % PLUGIN_HIST;
@@ -4558,52 +4561,41 @@ int pluginOutcomeFor(const char* outfile) {
             return plugin_hist_ok[i];
     return -1;
 }
-static int plugin_out_fresh(const char* path, unsigned long long start_ft) {
-    WCHAR w[2048];
-    int wn = utf8_path_to_wide(path, (int)strlen(path), w, 2047);
-    if (wn <= 0) return 0;
-    w[wn] = 0;
+static WCHAR plugin_wtmp[2048];
+static __attribute__((noinline)) int plugin_to_wide(const char* s, WCHAR* out, int cap) {
+    int n = utf8_path_to_wide(s, (int)strlen(s), out, cap - 1);
+    if (n <= 0) return 0;
+    out[n] = 0;
+    return n;
+}
+static __attribute__((noinline)) int plugin_out_fresh(const char* path, unsigned long long start_ft) {
+    if (!plugin_to_wide(path, plugin_wtmp, 2048)) return 0;
     WIN32_FILE_ATTRIBUTE_DATA ad;
-    if (!GetFileAttributesExW(w, GetFileExInfoStandard, &ad)) return 0;
+    if (!GetFileAttributesExW(plugin_wtmp, GetFileExInfoStandard, &ad)) return 0;
     if ((ad.nFileSizeHigh | ad.nFileSizeLow) == 0) return 0;
     unsigned long long mt = ((unsigned long long)ad.ftLastWriteTime.dwHighDateTime << 32) |
                             (unsigned long long)ad.ftLastWriteTime.dwLowDateTime;
     return mt >= start_ft;
 }
-static void plugin_unlink(const char* path) {
-    WCHAR w[2048];
-    int wn = utf8_path_to_wide(path, (int)strlen(path), w, 2047);
-    if (wn <= 0) return;
-    w[wn] = 0;
-    DeleteFileW(w);
-}
-static __attribute__((noinline)) HANDLE plugin_open_nul(DWORD access) {
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    HANDLE h = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           &sa, OPEN_EXISTING, 0, NULL);
-    return h == INVALID_HANDLE_VALUE ? NULL : h;
+static __attribute__((noinline)) void plugin_unlink(const char* path) {
+    if (plugin_to_wide(path, plugin_wtmp, 2048)) DeleteFileW(plugin_wtmp);
 }
 // Resolve the renderer the way CreateProcess needs it: absolute paths pass
 // through; bare names (the `true` test double, real tools on PATH) resolve
 // via SearchPathW. Returns length in WCHARs or 0.
-static int plugin_resolve_renderer(const char* renderer, WCHAR* out, int cap) {
-    if (!renderer || !*renderer || !out || cap <= 8) return 0;
-    if (strchr(renderer, '/') || strchr(renderer, '\\')) {
-        int n = utf8_path_to_wide(renderer, (int)strlen(renderer), out, cap - 1);
-        if (n <= 0) return 0;
-        out[n] = 0;
-        return n;
-    }
-    WCHAR name[512];
-    int nn = utf8_to_wide(renderer, (int)strlen(renderer), name, 511);
+static __attribute__((noinline)) int plugin_resolve_renderer(const char* renderer, WCHAR* out, int cap) {
+    if (strchr(renderer, '/') || strchr(renderer, '\\'))
+        return plugin_to_wide(renderer, out, cap);
+    int nn = utf8_to_wide(renderer, (int)strlen(renderer), plugin_wtmp, 511);
     if (nn <= 0) return 0;
-    name[nn] = 0;
-    DWORD n = SearchPathW(NULL, name, L".exe", (DWORD)(cap - 1), out, NULL);
-    if (n == 0 || n >= (DWORD)cap) return 0;
-    return (int)n;
+    plugin_wtmp[nn] = 0;
+    DWORD n = SearchPathW(NULL, plugin_wtmp, L".exe", (DWORD)(cap - 1), out, NULL);
+    return (n > 0 && n < (DWORD)cap) ? (int)n : 0;
 }
 int launchPluginRender(const char* renderer, const char* srcfile, const char* outfile) {
-    if (!renderer || !*renderer || !srcfile || !*srcfile || !outfile || !*outfile) return -1;
+    const char* chk[3] = { renderer, srcfile, outfile };
+    for (int i = 0; i < 3; i++)
+        if (!chk[i] || !*chk[i]) return -1;
     if (strlen(srcfile) >= 512 || strlen(outfile) >= 512) {
         fputs("read: plugin render path too long\n", stderr);
         return -1;
@@ -4612,23 +4604,13 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
     for (int i = 0; i < PLUGIN_MAX_INFLIGHT; i++)
         if (plugin_proc[i] == NULL) { slot = i; break; }
     if (slot < 0) return 0;
-    WCHAR rexe[1024];
-    if (plugin_resolve_renderer(renderer, rexe, 1024) <= 0) {
-        fprintf(stderr, "read: plugin render launch failed: %s\n", renderer);
-        return -1;
-    }
     // Embedded quotes in the renderer name or paths are refused (same
     // hostile-path stance as the shim writers upstream).
-    if (strchr(renderer, '"') || strchr(srcfile, '"') || strchr(outfile, '"')) {
-        fprintf(stderr, "read: plugin render launch failed: %s\n", renderer);
-        return -1;
-    }
-    WCHAR wsrc[2048], wout[2048];
-    int sn = utf8_path_to_wide(srcfile, (int)strlen(srcfile), wsrc, 2047);
-    int on = utf8_path_to_wide(outfile, (int)strlen(outfile), wout, 2047);
-    if (sn <= 0 || on <= 0) return -1;
-    wsrc[sn] = 0; wout[on] = 0;
-    WCHAR cmd[5200];
+    for (int i = 0; i < 3; i++)
+        if (strchr(chk[i], '"')) goto fail;
+    static WCHAR rexe[1024], wsrc[2048], wout[2048], cmd[5200];
+    if (plugin_resolve_renderer(renderer, rexe, 1024) <= 0) goto fail;
+    if (!plugin_to_wide(srcfile, wsrc, 2048) || !plugin_to_wide(outfile, wout, 2048)) return -1;
     _snwprintf(cmd, 5199, L"\"%s\" \"%s\" \"%s\"", rexe, wsrc, wout);
     cmd[5199] = 0;
     FILETIME now;
@@ -4639,23 +4621,20 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    // Quiet spawn: stdin/stdout/stderr to inheritable NUL handles (same
+    // Quiet spawn: stdin/stdout/stderr to one inheritable NUL handle (same
     // --dump-* purity rule as the posix_spawn /dev/null redirections on macOS).
-    si.hStdInput = plugin_open_nul(GENERIC_READ);
-    si.hStdOutput = plugin_open_nul(GENERIC_WRITE);
-    si.hStdError = plugin_open_nul(GENERIC_WRITE);
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE hnul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa, OPEN_EXISTING, 0, NULL);
+    if (hnul == INVALID_HANDLE_VALUE) hnul = NULL;
+    si.hStdInput = si.hStdOutput = si.hStdError = hnul;
     memset(&pi, 0, sizeof(pi));
-    LPCWSTR app = (wcschr(rexe, L'\\') || wcschr(rexe, L'/')) ? rexe : NULL;
-    BOOL ok = CreateProcessW(app, cmd, NULL, NULL, TRUE,
+    BOOL ok = CreateProcessW(rexe, cmd, NULL, NULL, TRUE,
                              CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
                              NULL, NULL, &si, &pi);
-    if (si.hStdInput) CloseHandle(si.hStdInput);
-    if (si.hStdOutput) CloseHandle(si.hStdOutput);
-    if (si.hStdError) CloseHandle(si.hStdError);
-    if (!ok) {
-        fprintf(stderr, "read: plugin render launch failed: %s\n", renderer);
-        return -1;
-    }
+    if (hnul) CloseHandle(hnul);
+    if (!ok) goto fail;
     CloseHandle(pi.hThread);
     plugin_proc[slot] = pi.hProcess;
     plugin_start_ft[slot] = start;
@@ -4663,22 +4642,26 @@ int launchPluginRender(const char* renderer, const char* srcfile, const char* ou
     plugin_copy512(plugin_src[slot], srcfile);
     plugin_copy512(plugin_out[slot], outfile);
     return 1;
+fail:
+    fprintf(stderr, "read: plugin render launch failed: %s\n", renderer);
+    return -1;
 }
 int pollPluginCompletions(void) {
     int drained = 0;
     ULONGLONG now_ms = GetTickCount64();
     for (int i = 0; i < PLUGIN_MAX_INFLIGHT; i++) {
-        if (plugin_proc[i] == NULL) continue;
+        HANDLE h = plugin_proc[i];
+        if (!h) continue;
         int timed_out = 0;
-        if (WaitForSingleObject(plugin_proc[i], 0) != WAIT_OBJECT_0) {
+        if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) {
             if (now_ms - plugin_start_ms[i] < 30000ULL) continue;
-            TerminateProcess(plugin_proc[i], 1);
-            WaitForSingleObject(plugin_proc[i], 100);
+            TerminateProcess(h, 1);
+            WaitForSingleObject(h, 100);
             timed_out = 1;
         }
         DWORD code = 1;
-        if (!timed_out) GetExitCodeProcess(plugin_proc[i], &code);
-        CloseHandle(plugin_proc[i]);
+        if (!timed_out) GetExitCodeProcess(h, &code);
+        CloseHandle(h);
         plugin_proc[i] = NULL;
         int ok = !timed_out && (code == 0) &&
             plugin_out_fresh(plugin_out[i], plugin_start_ft[i]);
@@ -4695,6 +4678,9 @@ int platform_test_plugin_active(void) {
     for (int i = 0; i < PLUGIN_MAX_INFLIGHT; i++) if (plugin_proc[i] != NULL) n++;
     return n;
 }
+#endif
+#if defined(__clang__)
+#pragma clang attribute pop
 #endif
 #endif
 
