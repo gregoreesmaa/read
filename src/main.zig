@@ -4313,16 +4313,12 @@ test "zatex engine negotiation is consistent (issues #354/#361/#364)" {
         // gallery (upstream #253-255/#269 shift accents/sums/sqrts) and
         // revisit this floor instead of rubber-stamping.
         try t.expectEqual(@as(u32, 0), ver);
-        // Engine-era floor (pinned 2026-10-03 against the v0.0.0
-        // submodule CI builds everywhere): the engine offers
-        // zatex_capabilities() with X_SCALE | RUN_COLOR | NEED_COUNTS
-        // | ERR_CODE, so the negotiated _ex path is active. Pre-v0.0.0
-        // dylibs took the frozen v1 path with a zero caps word; when
-        // this floor flips again the dylib changed — confirm
-        // wide-accent stretch in math_gallery screenshots, then update
-        // this pin (same tripwire discipline as before).
+        // Engine-era floor (pinned against third_party/zatex @ 28f5242):
+        // the engine offers zatex_capabilities() with X_SCALE | RUN_COLOR |
+        // NEED_COUNTS | ERR_CODE | RUN_X_SHEAR | RUN_MIRRORED | LAYOUT_V2
+        // (bits 0..6 = 127), so the negotiated _ex path is active.
         try t.expectEqual(@as(u32, 1), use_ex);
-        try t.expectEqual(@as(u32, 15), caps);
+        try t.expectEqual(@as(u32, 127), caps);
         // Conformance is clean whenever it runs; on the v0.0.0 engine
         // the probe is absent (ran == 0) and the count stays 0.
         try t.expectEqual(@as(i32, 0), conform_n);
