@@ -221,7 +221,9 @@ static void zatex_try_load(void) {
 static FT_Face zatex_face = NULL;
 
 static void zatex_ensure_face(void) {
-    if (zatex_face || !g_ft) return;
+    if (zatex_face) return;
+    register_app_fonts();
+    if (!g_ft) return;
     // Probe codepoint in the math core (infix fraction slash): whatever
     // face the fallback chain resolves for it becomes the math face, so
     // glyph ids, advances, and draw pixels can never disagree.
@@ -276,11 +278,11 @@ static int32_t zatex_advance(const void *ctx, uint16_t font, uint16_t glyph) {
     if (font < ZATEX_FACE_SLOTS && font != 0 && zatex_faces[font]) face = zatex_faces[font];
     if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)ZATEX_FONT_PX) != 0) return 500;
     if (FT_Load_Glyph(face, (FT_UInt)glyph, FT_LOAD_DEFAULT) != 0) return 500;
-    // 26.6 fixed-point advance at 100px = thousandths of an em directly.
+    // 26.6 fixed-point advance at 100px: * 10 / 64 = thousandths of an em.
     // Zero-width glyphs (combining accents) report 0 like the file;
     // load failures keep the 500 missing-glyph fallback.
-    int32_t units = (int32_t)((face->glyph->advance.x + 32) >> 6);
-    return units < 0 ? 500 : units;
+    if (face->glyph->advance.x < 0) return 500;
+    return (int32_t)(((int64_t)face->glyph->advance.x * 10 + 32) >> 6);
 }
 
 // KaTeX parity 40/1000em for every rule kind (macos_zatex.m: explicit,
@@ -549,27 +551,21 @@ static void zatex_blit_cached(ZatexAtlasEntry *e, float x, float y_top,
 // the destination device scale: one FreeType gray render per glyph at
 // run_px * q, composited max-coverage into the slice. Returns 1 with a
 // live slice, 0 to draw direct.
-static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, float font_px,
-                           float x, float y_top) {
+static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, float font_px) {
     extern float g_test_scale;
     float q = g_test_scale > 0.0f ? g_test_scale : 1.0f;
-    extern FT_Face zatex_face;
     int pw = (int)((double)lo->width * s * q + 0.5);
     int ph = (int)(((double)lo->height_above + (double)lo->depth_below) * s * q + 0.5);
     // Larger than a working-set slice: draw direct every frame.
     if (pw <= 0 || ph <= 0 || pw > 1024 || ph > 1024 || !zatex_face) return 0;
     unsigned char *slice = (unsigned char *)calloc((size_t)pw * ph, 1);
     if (!slice) return 0;
-    // Snapshot origin: the formula's ink box maps to slice (0,0); the
-    // blit re-adds the snapped destination origin (ox/oy fold the
-    // sub-device remainder, exactly like the macOS blit origin snap).
-    double ox = (double)x * q, oy = (double)y_top * q;
-    int ix = (int)(ox + 0.5), iy = (int)(oy + 0.5);
+    // Formula-local origin maps to slice (0,0); blit re-adds snapped (x, y_top).
     double s2 = s * q;
     for (uint32_t i = 0; i < lo->nrules; i++) {
         const ZatexRule *rl = &zatex_rules[i];
-        int rx = (int)((double)rl->x * s2 + 0.5) - ix;
-        int ry = (int)((double)rl->y * s2 + 0.5) - iy;
+        int rx = (int)((double)rl->x * s2 + 0.5);
+        int ry = (int)((double)rl->y * s2 + 0.5);
         int rw = (int)((double)rl->w * s2 + 0.5), rh = (int)((double)rl->h * s2 + 0.5);
         if (rh <= 0) rh = 1;
         for (int yy = ry; yy < ry + rh; yy++) {
@@ -593,8 +589,8 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
         // Stretched runs (issue #354): ink AND pen scale about the run
         // origin by x_scale/1000 (same recipe as the direct path).
         double xs = (double)zatex_xscale[i] / 1000.0;
-        double bx = (double)rn->x * s2 - ix;
-        double baseline = (double)rn->baseline_y * s2 - iy;
+        double bx = (double)rn->x * s2;
+        double baseline = (double)rn->baseline_y * s2;
         double acc = 0.0;
         for (uint32_t k = 0; k < rn->glyph_count; k++) {
             uint16_t gl = zatex_glyphs[rn->glyph_start + k];
@@ -604,7 +600,7 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
             }
             FT_Bitmap *bm = &face->glyph->bitmap;
             double s_run = run_px / 1000.0;
-            int dx = (int)(bx + acc * s_run * xs + 0.5);
+            int dx = (int)(bx + acc * s_run * xs + 0.5) + face->glyph->bitmap_left;
             int dy = (int)(baseline - face->glyph->bitmap_top + 0.5);
             for (int row = 0; row < (int)bm->rows; row++) {
                 int yy = dy + row;
@@ -624,8 +620,8 @@ static int zatex_rasterize(ZatexAtlasEntry *e, const ZatexLayout *lo, double s, 
     e->px = slice;
     e->w = pw;
     e->h = ph;
-    e->ox = ix - (int)(ox + 0.5);
-    e->oy = iy - (int)(oy + 0.5);
+    e->ox = 0;
+    e->oy = 0;
     return 1;
 }
 #endif
@@ -660,10 +656,15 @@ int platform_math_size(const char *tex, int tex_len, int display, float font_px,
 void platform_draw_math(const char *tex, int tex_len, int display, float font_px,
                         float x, float y_top,
                         unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
-    if (!g_canvas_px || !tex || tex_len <= 0 || font_px <= 0) return;
+    if (!g_draw_px || !tex || tex_len <= 0 || font_px <= 0) return;
     ZatexLayout lo;
     if (zatex_layout_once(tex, tex_len, display, &lo) != ZATEX_OK) return;
     double s = (double)font_px / 1000.0;
+    // Redirect to the active draw buffer (live canvas or headless scratch),
+    // matching platform_draw_rect / draw_text_common in linux.c.
+    unsigned char *saved_px = g_canvas_px;
+    int saved_w = g_win_w, saved_h = g_win_h;
+    g_canvas_px = g_draw_px; g_win_w = g_draw_w; g_win_h = g_draw_h;
 #ifdef TEST_HOOKS
     // Formula atlas (issue #355): on supersampled destinations a cached
     // raster blits 1:1 at the snapped formula origin; everywhere else
@@ -679,7 +680,7 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
             memcmp(e->head, tex, (size_t)hl) == 0) {
             zatex_blit_cached(e, x, y_top, r, g, b, a);
             zatex_atlas_hits++;
-            return;
+            goto done;
         }
         // Miss: evict the collision (if any) and take the slot. A failed
         // rasterize leaves the slot cold (NULL slice) and draws direct.
@@ -687,10 +688,10 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
         e->key = key;
         e->len = tex_len;
         memcpy(e->head, tex, (size_t)hl);
-        if (zatex_rasterize(e, &lo, s, font_px, x, y_top)) {
+        if (zatex_rasterize(e, &lo, s, font_px)) {
             zatex_blit_cached(e, x, y_top, r, g, b, a);
             zatex_atlas_misses++;
-            return;
+            goto done;
         }
     }
 #endif
@@ -703,7 +704,7 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
         if (y1 <= y0) y1 = y0 + 1.0f;
         fill_rect_px(rx, y0, rw, y1 - y0, r, g, b, a);
     }
-    if (!zatex_face) return;
+    if (!zatex_face) goto done;
     for (uint32_t i = 0; i < lo.nruns; i++) {
         ZatexRun *rn = &zatex_runs[i];
         if (rn->glyph_count == 0 || rn->glyph_start + rn->glyph_count > ZATEX_GLYPHS_CAP) continue;
@@ -740,7 +741,7 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
                 continue;
             }
             FT_Bitmap *bm = &face->glyph->bitmap;
-            int dx = (int)(bx + acc * s_run * xs + 0.5);
+            int dx = (int)(bx + acc * s_run * xs + 0.5) + face->glyph->bitmap_left;
             int dy = (int)(baseline - face->glyph->bitmap_top + 0.5);
             int c0 = 0, c1 = (int)bm->width, r0 = 0, r1 = (int)bm->rows;
             if (dx < g_clip_x0) c0 = (int)(g_clip_x0 - dx);
@@ -762,4 +763,6 @@ void platform_draw_math(const char *tex, int tex_len, int display, float font_px
             acc += adv;
         }
     }
+done:
+    g_canvas_px = saved_px; g_win_w = saved_w; g_win_h = saved_h;
 }

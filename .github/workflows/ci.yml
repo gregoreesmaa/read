@@ -59,6 +59,17 @@ jobs:
         run: sh scripts/math_parity.sh ./zig-out/bin/read-test
       - name: Release build
         run: zig build -Doptimize=ReleaseFast
+      - name: Screenshot smoke test (testing binary carries the headless CLI)
+        run: ./zig-out/bin/read-test --screenshot /tmp/smoke.png showcase.md && ls -lh /tmp/smoke.png
+      - name: Screenshot suite (slim visual regression set)
+        run: CI_SUITE=slim ./scripts/screenshot_suite.sh screenshots/macos
+      - name: Attach macOS screenshots to the run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-macos
+          path: screenshots/macos/
+          retention-days: 14
       - name: Binary size budget (ship binary, see AGENTS.md §1)
         run: ./scripts/size_gate.sh zig-out/bin/read
       - name: App bundle (icon + plist, issue #102)
@@ -67,8 +78,6 @@ jobs:
           sh scripts/check_app_bundle.sh /tmp/ReadApp/Read.app
       - name: Ship/test separation (no hooks in ship binary, see AGENTS.md §1)
         run: sh scripts/ship_separation.sh ./zig-out/bin/read ./zig-out/bin/read-test showcase.md
-      - name: Screenshot smoke test (testing binary carries the headless CLI)
-        run: ./zig-out/bin/read-test --screenshot /tmp/smoke.png showcase.md && ls -lh /tmp/smoke.png
       - name: Damage parity (selection records under partial redraws)
         run: sh scripts/damage_parity.sh ./zig-out/bin/read-test showcase.md
       - name: Retina text coverage (2x batch-clip regression)
@@ -83,15 +92,6 @@ jobs:
         run: ./scripts/fuzz_render.sh ./zig-out/bin/read-test showcase.md 2
       - name: test_cases discipline (exactly 1 scrollable-doc case)
         run: sh scripts/check_test_cases.sh
-      - name: Screenshot suite (slim visual regression set)
-        run: CI_SUITE=slim ./scripts/screenshot_suite.sh screenshots/macos
-      - name: Attach macOS screenshots to the run
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: screenshots-macos
-          path: screenshots/macos/
-          retention-days: 14
 
   # Portability check: core tests + build must also pass on Linux.
   # (The X11 backend links there too; see build.zig.)

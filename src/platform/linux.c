@@ -854,22 +854,40 @@ static void draw_run_pixels(const char* text, int len, float x, float y, float f
     // macos dest snap).
     float pen_snap = roundf(pen * g_output_scale) / g_output_scale;
     pen = pen_snap;
+    // Decode UTF-8 codepoints; reverse RTL runs (Hebrew/Arabic) so
+    // FreeType's left-to-right pen draws them in visual right-to-left order.
+    uint32_t cps[256];
     int idx = 0;
     while (idx < len) {
-        uint32_t cp = utf8_next(text, len, &idx);
-        if (cp == 0x200B || cp == 0x00AD) continue;
-        GlyphEntry* e = glyph_ensure(cp, style, (int)(font_size + 0.5f), is_mono);
-        if (!e) {
-            pen += font_size * 0.5f;
-            continue;
+        int n = 0, is_rtl = 0;
+        while (idx < len && n < 256) {
+            uint32_t cp = utf8_next(text, len, &idx);
+            if (cp == 0x200B || cp == 0x00AD) continue;
+            if ((cp >= 0x0590u && cp <= 0x05FFu) ||
+                (cp >= 0x0600u && cp <= 0x06FFu) ||
+                (cp >= 0xFB50u && cp <= 0xFEFCu))
+                is_rtl = 1;
+            cps[n++] = cp;
         }
-        // Device-space glyph origin: pen + (bitmap_left, baseline - top).
-        float gtop = (float)e->top;
-        int gx = (int)floorf(pen);
-        int gy = (int)floorf(baseline - gtop);
-        blit_glyph(gx, gy, e, r, gg, b, a);
-        pen += (float)e->adv_ip;
-        if (is_heading) pen += tracking;
+        if (is_rtl) {
+            for (int l = 0, hi = n - 1; l < hi; l++, hi--) {
+                uint32_t tmp = cps[l]; cps[l] = cps[hi]; cps[hi] = tmp;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            GlyphEntry* e = glyph_ensure(cps[i], style, (int)(font_size + 0.5f), is_mono);
+            if (!e) {
+                pen += font_size * 0.5f;
+                continue;
+            }
+            // Device-space glyph origin: pen + (bitmap_left, baseline - top).
+            float gtop = (float)e->top;
+            int gx = (int)floorf(pen);
+            int gy = (int)floorf(baseline - gtop);
+            blit_glyph(gx, gy, e, r, gg, b, a);
+            pen += (float)e->adv_ip;
+            if (is_heading) pen += tracking;
+        }
     }
 }
 
