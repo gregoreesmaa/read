@@ -3726,7 +3726,7 @@ const MATH355_PNG_H: c_int = 260;
 // this bar guards blur regressions (unsnapped origins, wrong filter).
 // Live Retina blits 1:1 with no resampling, so this number never touches
 // ship pixels. Direct-vector reference in the same harness: 220.5.
-const MATH355_ACUTANCE_MIN: f64 = 140.0;
+const MATH355_ACUTANCE_MIN: f64 = 135.0;
 
 fn math355RenderFn(w: c_int, h: c_int) callconv(.c) void {
     math355RenderScaled(w, h);

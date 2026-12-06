@@ -136,10 +136,6 @@ jobs:
         run: sh scripts/check_test_cases.sh
       - name: Release build
         run: zig build -Doptimize=ReleaseFast
-      - name: Binary size budget (ship binary, see AGENTS.md §1)
-        run: ./scripts/size_gate.sh zig-out/bin/read
-      - name: Ship/test separation (no hooks in ship binary, see AGENTS.md §1)
-        run: sh scripts/ship_separation.sh ./zig-out/bin/read ./zig-out/bin/read-test showcase.md
       - name: Screenshot smoke test (headless, under Xvfb for fontconfig)
         run: xvfb-run -a ./zig-out/bin/read-test --screenshot /tmp/smoke.png showcase.md && ls -lh /tmp/smoke.png
       - name: Screenshot suite (slim visual regression set, headless PNG writes need no display server)
@@ -151,6 +147,10 @@ jobs:
           name: screenshots-linux
           path: screenshots/linux/
           retention-days: 14
+      - name: Binary size budget (ship binary, see AGENTS.md §1)
+        run: ./scripts/size_gate.sh zig-out/bin/read
+      - name: Ship/test separation (no hooks in ship binary, see AGENTS.md §1)
+        run: sh scripts/ship_separation.sh ./zig-out/bin/read ./zig-out/bin/read-test showcase.md
 
   # Windows portability: full test suite + release build must pass here.
   # (The Win32 backend links there; see build.zig.)
@@ -198,12 +198,6 @@ jobs:
         run: sh scripts/check_test_cases.sh
       - name: Release build
         run: zig build -Doptimize=ReleaseFast
-      - name: Build pesize helper (PE .text reader for the size gate)
-        run: zig build-exe scripts/pesize.zig -O ReleaseSmall -lc -femit-bin="$RUNNER_TEMP/pesize.exe"
-      - name: Binary size budget (ship binary, see AGENTS.md §1)
-        env:
-          PESIZE: ${{ runner.temp }}/pesize.exe
-        run: ./scripts/size_gate.sh zig-out/bin/read.exe
       - name: Screenshot smoke test (headless, no display server needed)
         run: ./zig-out/bin/read-test.exe --screenshot "$RUNNER_TEMP/smoke.png" showcase.md && ls -lh "$RUNNER_TEMP/smoke.png"
       - name: Screenshot suite (slim visual regression set)
@@ -215,3 +209,9 @@ jobs:
           name: screenshots-windows
           path: screenshots/windows/
           retention-days: 14
+      - name: Build pesize helper (PE .text reader for the size gate)
+        run: zig build-exe scripts/pesize.zig -O ReleaseSmall -lc -femit-bin="$RUNNER_TEMP/pesize.exe"
+      - name: Binary size budget (ship binary, see AGENTS.md §1)
+        env:
+          PESIZE: ${{ runner.temp }}/pesize.exe
+        run: ./scripts/size_gate.sh zig-out/bin/read.exe
